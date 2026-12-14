@@ -146,7 +146,7 @@ let bookingSuccessInfo = null; // { bookingId, skillTitle, credits, newBalance }
 let modalError = null;
 
 // Motion tracking state
-let hasPlayedHeroToken = false;
+let hasPlayedHeroIntro = false;
 let hasStaggeredCards = false;
 let prevTab = activeTab;
 let prevIndicatorRect = null;
@@ -155,6 +155,13 @@ let lastHighlightedTxId = null;
 let lastChangedBookingId = null;
 let shouldAnimateModal = false;
 let shouldAnimateCardsFilter = false;
+let shouldShakeError = false;
+let pendingTransferAnim = null; // { kind: 'book' | 'cancel' | 'complete', amount: number, sourceRect?: DOMRect }
+
+// Grid pulse loop state (paused when tab hidden or hero off-screen)
+let gridPulseFrameId = null;
+let heroVisible = true;
+let heroObserver = null;
 
 // Marketplace filters
 let filters = {
@@ -233,6 +240,131 @@ function exportLedgerCsv(memberId) {
   URL.revokeObjectURL(url);
 }
 
+// Skill Exchange Grid node coordinates in 720x196 SVG viewBox
+const GRID_HUB = { x: 360, y: 98 };
+const GRID_NODE_COORDS = [
+  { x: 105, y: 34 },
+  { x: 105, y: 98 },
+  { x: 105, y: 162 },
+  { x: 615, y: 34 },
+  { x: 615, y: 98 },
+  { x: 615, y: 162 },
+];
+
+function renderSkillExchangeHero(activeMember, balance, activeBookings, now) {
+  const sectorCounts = CATEGORIES.map((cat, idx) => ({
+    cat,
+    openCount: appState.offers.filter(
+      (o) => o.category === cat && getOpenSlots(o, now).length > 0
+    ).length,
+    pos: GRID_NODE_COORDS[idx] || { x: 105, y: 34 + idx * 30 },
+  }));
+
+  return `
+    <div class="hero-wrap" id="hero-wrap">
+      <section class="hero-banner" aria-label="Skill Exchange Grid">
+        <div class="hero-grid-bg" aria-hidden="true"></div>
+        <div class="hero-top">
+          <div class="hero-left">
+            <h2 id="hero-title">Skill Exchange Grid</h2>
+            <p>Signed in as <strong>${escapeHtml(activeMember.name)}</strong> (${escapeHtml(activeMember.major)}) · ${apiAvailable ? 'Server synced' : 'Local mode'}</p>
+            <span class="roll-chip">Roll No: 2601040047</span>
+          </div>
+
+          <div class="hero-stats">
+            <div class="hero-stat">
+              <span class="hero-stat-val" data-balance-counter="${balance}" data-balance-suffix="cr">${balance} cr</span>
+              <span class="hero-stat-lbl">Wallet</span>
+            </div>
+            <div class="hero-stat">
+              <span class="hero-stat-val">${appState.offers.length}</span>
+              <span class="hero-stat-lbl">Offers</span>
+            </div>
+            <div class="hero-stat">
+              <span class="hero-stat-val">${activeBookings}/${MAX_ACTIVE_BOOKINGS}</span>
+              <span class="hero-stat-lbl">Booked</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="skill-grid-stage">
+          <svg class="skill-grid-svg" viewBox="0 0 720 196" role="group" aria-label="Skill category network">
+            ${sectorCounts
+              .map((n, i) => {
+                const isActive = filters.category === n.cat;
+                return `
+                  <line
+                    class="grid-link ${isActive ? 'active' : ''}"
+                    data-grid-link="${i}"
+                    x1="${GRID_HUB.x}"
+                    y1="${GRID_HUB.y}"
+                    x2="${n.pos.x}"
+                    y2="${n.pos.y}"
+                  />
+                  <circle
+                    class="grid-pulse"
+                    data-grid-pulse="${i}"
+                    cx="${GRID_HUB.x}"
+                    cy="${GRID_HUB.y}"
+                    r="3.5"
+                    aria-hidden="true"
+                  />
+                `;
+              })
+              .join('')}
+
+            <g aria-hidden="true">
+              <rect class="grid-hub" x="${GRID_HUB.x - 54}" y="${GRID_HUB.y - 22}" width="108" height="44" rx="4" />
+              <text class="grid-hub-text" x="${GRID_HUB.x}" y="${GRID_HUB.y + 4}">SkillSwap</text>
+            </g>
+
+            ${sectorCounts
+              .map((n) => {
+                const isActive = filters.category === n.cat;
+                return `
+                  <g
+                    class="grid-node-group ${isActive ? 'active' : ''}"
+                    role="button"
+                    tabindex="0"
+                    aria-pressed="${isActive ? 'true' : 'false'}"
+                    aria-label="Filter ${escapeHtml(n.cat)}, ${n.openCount} open slots"
+                    data-action="toggle-grid-category"
+                    data-sector="${escapeHtml(n.cat)}"
+                  >
+                    <rect class="grid-node-box" x="${n.pos.x - 86}" y="${n.pos.y - 22}" width="172" height="44" rx="3" />
+                    <text class="grid-node-title" x="${n.pos.x}" y="${n.pos.y - 2}">${escapeHtml(n.cat)}</text>
+                    <text class="grid-node-count" x="${n.pos.x}" y="${n.pos.y + 14}">${n.openCount} open</text>
+                  </g>
+                `;
+              })
+              .join('')}
+          </svg>
+
+          <div class="skill-grid-mobile" role="group" aria-label="Skill category nodes">
+            ${sectorCounts
+              .map((n) => {
+                const isActive = filters.category === n.cat;
+                return `
+                  <button
+                    type="button"
+                    class="skill-node-pill ${isActive ? 'active' : ''}"
+                    aria-pressed="${isActive ? 'true' : 'false'}"
+                    data-action="toggle-grid-category"
+                    data-sector="${escapeHtml(n.cat)}"
+                  >
+                    <strong>${escapeHtml(n.cat)}</strong>
+                    <span>${n.openCount} open</span>
+                  </button>
+                `;
+              })
+              .join('')}
+          </div>
+        </div>
+      </section>
+    </div>
+  `;
+}
+
 function renderOfferCard(offer, now) {
   const mentor = getMemberById(offer.mentorId);
   const openSlots = getOpenSlots(offer, now);
@@ -245,40 +377,42 @@ function renderOfferCard(offer, now) {
       : '★ New';
 
   return `
-    <article class="card" data-offer-card="${offer.id}">
-      <div>
-        <div class="card-header">
-          <h3 class="card-title">${escapeHtml(offer.title)}</h3>
-          <span class="cost-badge">${offer.creditCost} cr</span>
+    <div class="card-wrap">
+      <article class="card" data-offer-card="${offer.id}">
+        <div>
+          <div class="card-header">
+            <h3 class="card-title">${escapeHtml(offer.title)}</h3>
+            <span class="cost-badge">${offer.creditCost} cr</span>
+          </div>
+          <p class="card-desc">${escapeHtml(offer.description)}</p>
+          <div class="tags">
+            <span class="tag">${escapeHtml(offer.category)}</span>
+            <span class="tag tag-lavender">${offer.level}</span>
+            <span class="tag">${offer.duration} min</span>
+            <span class="tag">${ratingLabel}</span>
+            ${
+              isFullyBooked
+                ? `<span class="tag tag-booked">Fully Booked</span>`
+                : `<span class="tag">${openSlots.length} open slot${openSlots.length === 1 ? '' : 's'}</span>`
+            }
+            ${isOwnOffer ? `<span class="tag tag-taken">Your Offer</span>` : ''}
+          </div>
         </div>
-        <p class="card-desc">${escapeHtml(offer.description)}</p>
-        <div class="tags">
-          <span class="tag">${escapeHtml(offer.category)}</span>
-          <span class="tag tag-indigo">${offer.level}</span>
-          <span class="tag">${offer.duration} min</span>
-          <span class="tag">${ratingLabel}</span>
+        <div class="card-meta">
+          <div class="mentor-chip">
+            <span class="avatar" aria-hidden="true">${initials(mentor?.name || 'M')}</span>
+            <span>${escapeHtml(mentor?.name || 'Unknown')}</span>
+          </div>
           ${
-            isFullyBooked
-              ? `<span class="tag tag-booked">Fully Booked</span>`
-              : `<span class="tag">${openSlots.length} open slot${openSlots.length === 1 ? '' : 's'}</span>`
+            isOwnOffer
+              ? `<button class="btn btn-outline btn-sm" disabled title="You cannot book your own offer">Your Offer</button>`
+              : isFullyBooked
+              ? `<button class="btn btn-outline btn-sm" disabled>Fully Booked</button>`
+              : `<button class="btn btn-primary btn-sm" data-action="open-book" data-offer-id="${offer.id}">Book session</button>`
           }
-          ${isOwnOffer ? `<span class="tag tag-taken">Your Offer</span>` : ''}
         </div>
-      </div>
-      <div class="card-meta">
-        <div class="mentor-chip">
-          <span class="avatar" aria-hidden="true">${initials(mentor?.name || 'M')}</span>
-          <span>${escapeHtml(mentor?.name || 'Unknown')}</span>
-        </div>
-        ${
-          isOwnOffer
-            ? `<button class="btn btn-outline btn-sm" disabled title="You cannot book your own offer">Your Offer</button>`
-            : isFullyBooked
-            ? `<button class="btn btn-outline btn-sm" disabled>Fully Booked</button>`
-            : `<button class="btn btn-primary btn-sm" data-action="open-book" data-offer-id="${offer.id}">Book Session</button>`
-        }
-      </div>
-    </article>
+      </article>
+    </div>
   `;
 }
 
@@ -308,32 +442,7 @@ function renderMarketplace(now) {
     return getOfferAverageRating(b) - getOfferAverageRating(a);
   });
 
-  const sectorCounts = CATEGORIES.map((cat) => ({
-    cat,
-    openCount: appState.offers.filter(
-      (o) => o.category === cat && getOpenSlots(o, now).length > 0
-    ).length,
-  }));
-
   return `
-    <section class="sector-pulse" aria-label="Skill category filters">
-      <span class="sector-pulse-title">Skill Categories</span>
-      <div class="sector-chips">
-        <button class="sector-chip ${filters.category === 'All' ? 'active' : ''}" data-action="pick-sector" data-sector="All">
-          All (${appState.offers.length})
-        </button>
-        ${sectorCounts
-          .map(
-            (s) => `
-          <button class="sector-chip ${filters.category === s.cat ? 'active' : ''}" data-action="pick-sector" data-sector="${s.cat}">
-            ${escapeHtml(s.cat)} · ${s.openCount} open
-          </button>
-        `
-          )
-          .join('')}
-      </div>
-    </section>
-
     ${
       recommended.length > 0
         ? `
@@ -386,9 +495,11 @@ function renderMarketplace(now) {
     ${
       filtered.length === 0
         ? `
-      <div class="panel empty-state">
-        <h3>No matching skill offers</h3>
-        <p>Try clearing your search or changing the category and level filters.</p>
+      <div class="panel-wrap">
+        <div class="panel empty-state">
+          <h3>No matching skill offers</h3>
+          <p>Try clearing your search or changing the category and level filters.</p>
+        </div>
       </div>
     `
         : `
@@ -432,58 +543,60 @@ function renderWallet() {
       </div>
     </div>
 
-    <div class="panel">
-      <div class="panel-header">
-        <div>
-          <h3 class="panel-title">Credit Ledger — ${escapeHtml(member.name)}</h3>
-          <small class="muted-note">
-            Reconciliation: ${member.startingCredits} (starting) + (${ledgerSum >= 0 ? '+' : ''}${ledgerSum} ledger sum) = <strong>${balance} credits</strong>
-          </small>
+    <div class="panel-wrap">
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h3 class="panel-title">Credit Ledger — ${escapeHtml(member.name)}</h3>
+            <small class="muted-note">
+              Reconciliation: ${member.startingCredits} (starting) + (${ledgerSum >= 0 ? '+' : ''}${ledgerSum} ledger sum) = <strong>${balance} credits</strong>
+            </small>
+          </div>
+          <button class="btn btn-secondary btn-sm" data-action="export-csv">Export CSV</button>
         </div>
-        <button class="btn btn-secondary btn-sm" data-action="export-csv">Export CSV</button>
-      </div>
 
-      ${
-        ledger.length === 0
-          ? `
-        <div class="empty-state">
-          <h3>No transactions yet</h3>
-          <p>Book a session or teach a skill to see your credit history here.</p>
-        </div>
-      `
-          : `
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Date</th>
-                <th>Type</th>
-                <th>Description</th>
-                <th>Session ID</th>
-                <th>Amount</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${ledger
-                .map(
-                  (tx) => `
-                <tr class="${tx.id === lastHighlightedTxId ? 'row-highlight' : ''}">
-                  <td>${formatDateTime(tx.date)}</td>
-                  <td style="text-transform:capitalize;font-weight:600">${escapeHtml(tx.type)}</td>
-                  <td>${escapeHtml(tx.description)}</td>
-                  <td><code>${escapeHtml(tx.bookingId || '—')}</code></td>
-                  <td class="${tx.amount >= 0 ? 'amount-pos' : 'amount-neg'}">
-                    ${tx.amount >= 0 ? `+${tx.amount}` : tx.amount} cr
-                  </td>
+        ${
+          ledger.length === 0
+            ? `
+          <div class="empty-state">
+            <h3>No transactions yet</h3>
+            <p>Book a session or teach a skill to see your credit history here.</p>
+          </div>
+        `
+            : `
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>Type</th>
+                  <th>Description</th>
+                  <th>Session ID</th>
+                  <th>Amount</th>
                 </tr>
-              `
-                )
-                .join('')}
-            </tbody>
-          </table>
-        </div>
-      `
-      }
+              </thead>
+              <tbody>
+                ${ledger
+                  .map(
+                    (tx) => `
+                  <tr class="${tx.id === lastHighlightedTxId ? 'row-highlight' : ''}">
+                    <td>${formatDateTime(tx.date)}</td>
+                    <td style="text-transform:capitalize;font-weight:600">${escapeHtml(tx.type)}</td>
+                    <td>${escapeHtml(tx.description)}</td>
+                    <td><code>${escapeHtml(tx.bookingId || '—')}</code></td>
+                    <td class="${tx.amount >= 0 ? 'amount-pos' : 'amount-neg'}">
+                      ${tx.amount >= 0 ? `+${tx.amount}` : tx.amount} cr
+                    </td>
+                  </tr>
+                `
+                  )
+                  .join('')}
+              </tbody>
+            </table>
+          </div>
+        `
+        }
+      </div>
     </div>
   `;
 }
@@ -496,96 +609,98 @@ function renderMySessions(now) {
     .sort((a, b) => new Date(b.startTime).getTime() - new Date(a.startTime).getTime());
 
   return `
-    <div class="panel">
-      <div class="panel-header">
-        <div>
-          <h3 class="panel-title">My Learning Sessions</h3>
-          <small class="muted-note">
-            Active bookings: ${getActiveBookingsCount(appState, memberId)} / ${MAX_ACTIVE_BOOKINGS}. Cancel ≥2h before start for a 100% refund, or &lt;2h for a 50% refund (rounded down).
-          </small>
+    <div class="panel-wrap">
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h3 class="panel-title">My Learning Sessions</h3>
+            <small class="muted-note">
+              Active bookings: ${getActiveBookingsCount(appState, memberId)} / ${MAX_ACTIVE_BOOKINGS}. Cancel ≥2h before start for a 100% refund, or &lt;2h for a 50% refund (rounded down).
+            </small>
+          </div>
         </div>
-      </div>
 
-      ${
-        sessions.length === 0
-          ? `
-        <div class="empty-state">
-          <h3>No sessions booked yet</h3>
-          <p>Browse the Skill Marketplace to book your first peer session.</p>
-        </div>
-      `
-          : `
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Booking ID</th>
-                <th>Skill</th>
-                <th>Mentor</th>
-                <th>Scheduled Time</th>
-                <th>Credits</th>
-                <th>Status</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${sessions
-                .map((b) => {
-                  const mentor = getMemberById(b.mentorId);
-                  const msUntil = new Date(b.startTime).getTime() - now;
-                  const fullRefund = msUntil >= TWO_HOURS_MS;
-                  const refundPreview = fullRefund ? b.credits : Math.floor(b.credits / 2);
+        ${
+          sessions.length === 0
+            ? `
+          <div class="empty-state">
+            <h3>No sessions booked yet</h3>
+            <p>Browse the Marketplace to book your first peer session.</p>
+          </div>
+        `
+            : `
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Booking ID</th>
+                  <th>Skill</th>
+                  <th>Mentor</th>
+                  <th>Scheduled Time</th>
+                  <th>Credits</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${sessions
+                  .map((b) => {
+                    const mentor = getMemberById(b.mentorId);
+                    const msUntil = new Date(b.startTime).getTime() - now;
+                    const fullRefund = msUntil >= TWO_HOURS_MS;
+                    const refundPreview = fullRefund ? b.credits : Math.floor(b.credits / 2);
 
-                  let actionHtml = '—';
-                  let countdownHtml = '';
-                  if (b.status === 'Booked') {
-                    countdownHtml = `
-                      <div>
-                        <span class="countdown-tag ${fullRefund ? 'countdown-safe' : 'countdown-warn'}">
-                          ${formatCountdown(msUntil)} · ${fullRefund ? '100% refund' : '50% refund'}
-                        </span>
-                      </div>
-                    `;
-                    actionHtml = `
-                      <button class="btn btn-danger btn-sm" data-action="cancel-booking" data-booking-id="${b.id}">
-                        Cancel (${fullRefund ? 'Full' : '50%'}: ${refundPreview} cr)
-                      </button>
-                    `;
-                  } else if (b.status === 'Completed') {
-                    if (b.rating !== null && b.rating !== undefined) {
-                      actionHtml = `<span style="font-weight:700;color:var(--warning)">Rated ★ ${b.rating}/5</span>`;
-                    } else {
-                      actionHtml = `
-                        <div class="star-group" aria-label="Rate session 1 to 5">
-                          ${[1, 2, 3, 4, 5]
-                            .map(
-                              (score) =>
-                                `<button class="star-btn" data-action="rate-booking" data-booking-id="${b.id}" data-score="${score}" title="Rate ${score} star${score > 1 ? 's' : ''}">${score}★</button>`
-                            )
-                            .join('')}
+                    let actionHtml = '—';
+                    let countdownHtml = '';
+                    if (b.status === 'Booked') {
+                      countdownHtml = `
+                        <div>
+                          <span class="countdown-tag ${fullRefund ? 'countdown-safe' : 'countdown-warn'}">
+                            ${formatCountdown(msUntil)} · ${fullRefund ? '100% refund' : '50% refund'}
+                          </span>
                         </div>
                       `;
+                      actionHtml = `
+                        <button class="btn btn-danger btn-sm" data-action="cancel-booking" data-booking-id="${b.id}">
+                          Cancel (${fullRefund ? 'Full' : '50%'}: ${refundPreview} cr)
+                        </button>
+                      `;
+                    } else if (b.status === 'Completed') {
+                      if (b.rating !== null && b.rating !== undefined) {
+                        actionHtml = `<span style="font-weight:700;color:var(--warning)">Rated ★ ${b.rating}/5</span>`;
+                      } else {
+                        actionHtml = `
+                          <div class="star-group" aria-label="Rate session 1 to 5">
+                            ${[1, 2, 3, 4, 5]
+                              .map(
+                                (score) =>
+                                  `<button class="star-btn" data-action="rate-booking" data-booking-id="${b.id}" data-score="${score}" title="Rate ${score} star${score > 1 ? 's' : ''}">${score}★</button>`
+                              )
+                              .join('')}
+                          </div>
+                        `;
+                      }
                     }
-                  }
 
-                  return `
-                    <tr data-booking-row="${b.id}">
-                      <td><code>${escapeHtml(b.id)}</code></td>
-                      <td><strong>${escapeHtml(b.skillTitle)}</strong></td>
-                      <td>${escapeHtml(mentor?.name || 'Unknown')}</td>
-                      <td>${formatDateTime(b.startTime)}${countdownHtml}</td>
-                      <td>${b.credits} cr</td>
-                      <td><span class="status-badge status-${b.status}">${b.status}</span></td>
-                      <td>${actionHtml}</td>
-                    </tr>
-                  `;
-                })
-                .join('')}
-            </tbody>
-          </table>
-        </div>
-      `
-      }
+                    return `
+                      <tr data-booking-row="${b.id}">
+                        <td><code>${escapeHtml(b.id)}</code></td>
+                        <td><strong>${escapeHtml(b.skillTitle)}</strong></td>
+                        <td>${escapeHtml(mentor?.name || 'Unknown')}</td>
+                        <td>${formatDateTime(b.startTime)}${countdownHtml}</td>
+                        <td>${b.credits} cr</td>
+                        <td><span class="status-badge status-${b.status}">${b.status}</span></td>
+                        <td>${actionHtml}</td>
+                      </tr>
+                    `;
+                  })
+                  .join('')}
+              </tbody>
+            </table>
+          </div>
+        `
+        }
+      </div>
     </div>
   `;
 }
@@ -599,154 +714,158 @@ function renderMentorDesk(now) {
 
   return `
     <div class="mentor-grid">
-      <section class="panel">
-        <div class="panel-header">
-          <h3 class="panel-title">Create a Skill Offer</h3>
-        </div>
-        <form id="create-offer-form">
-          <div class="field" style="margin-bottom:12px">
-            <label for="offer-title">Skill Title</label>
-            <input id="offer-title" class="input" type="text" placeholder="e.g. Intro to TypeScript Generics" value="${escapeHtml(draftOfferForm.title)}" required />
+      <div class="panel-wrap">
+        <section class="panel">
+          <div class="panel-header">
+            <h3 class="panel-title">Create a Skill Offer</h3>
           </div>
-
-          <div class="form-grid" style="margin-bottom:12px">
-            <div class="field">
-              <label for="offer-category">Category</label>
-              <select id="offer-category" class="select">
-                ${CATEGORIES.map(
-                  (c) =>
-                    `<option value="${c}" ${draftOfferForm.category === c ? 'selected' : ''}>${c}</option>`
-                ).join('')}
-              </select>
+          <form id="create-offer-form">
+            <div class="field" style="margin-bottom:12px">
+              <label for="offer-title">Skill Title</label>
+              <input id="offer-title" class="input" type="text" placeholder="e.g. Intro to TypeScript Generics" value="${escapeHtml(draftOfferForm.title)}" required />
             </div>
-            <div class="field">
-              <label for="offer-level">Level</label>
-              <select id="offer-level" class="select">
-                ${LEVELS.map(
-                  (l) =>
-                    `<option value="${l}" ${draftOfferForm.level === l ? 'selected' : ''}>${l}</option>`
-                ).join('')}
-              </select>
+
+            <div class="form-grid" style="margin-bottom:12px">
+              <div class="field">
+                <label for="offer-category">Category</label>
+                <select id="offer-category" class="select">
+                  ${CATEGORIES.map(
+                    (c) =>
+                      `<option value="${c}" ${draftOfferForm.category === c ? 'selected' : ''}>${c}</option>`
+                  ).join('')}
+                </select>
+              </div>
+              <div class="field">
+                <label for="offer-level">Level</label>
+                <select id="offer-level" class="select">
+                  ${LEVELS.map(
+                    (l) =>
+                      `<option value="${l}" ${draftOfferForm.level === l ? 'selected' : ''}>${l}</option>`
+                  ).join('')}
+                </select>
+              </div>
+            </div>
+
+            <div class="form-grid" style="margin-bottom:12px">
+              <div class="field">
+                <label for="offer-duration">Duration</label>
+                <select id="offer-duration" class="select">
+                  ${DURATIONS.map(
+                    (d) =>
+                      `<option value="${d}" ${Number(draftOfferForm.duration) === d ? 'selected' : ''}>${d} minutes</option>`
+                  ).join('')}
+                </select>
+              </div>
+              <div class="field">
+                <label for="offer-cost">Credit Cost (1–5)</label>
+                <input id="offer-cost" class="input" type="number" min="1" max="5" value="${draftOfferForm.creditCost}" required />
+              </div>
+            </div>
+
+            <div class="field" style="margin-bottom:12px">
+              <label for="offer-desc">Short Description</label>
+              <textarea id="offer-desc" class="textarea" rows="2" placeholder="What will the learner walk away with?">${escapeHtml(draftOfferForm.description)}</textarea>
+            </div>
+
+            <div class="field" style="margin-bottom:14px">
+              <label for="new-slot-input">Available Time Slots (next 7 days)</label>
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <input id="new-slot-input" class="input" style="flex:1;min-width:180px" type="datetime-local" value="${defaultFutureDatetimeLocal(72)}" />
+                <button type="button" class="btn btn-secondary" data-action="add-draft-slot">Add Slot</button>
+              </div>
+              <div class="slot-list">
+                ${
+                  draftSlots.length === 0
+                    ? `<small style="color:var(--error);font-weight:700">No slots added yet. Add at least 1 future slot.</small>`
+                    : draftSlots
+                        .map(
+                          (s, idx) => `
+                    <div class="slot-item">
+                      <span>${formatDateTime(s)}</span>
+                      <button type="button" class="btn btn-danger btn-sm" data-action="remove-draft-slot" data-slot-idx="${idx}">Remove</button>
+                    </div>
+                  `
+                        )
+                        .join('')
+                }
+              </div>
+            </div>
+
+            <button type="submit" class="btn btn-primary" style="width:100%">Publish Skill Offer</button>
+          </form>
+        </section>
+      </div>
+
+      <div class="panel-wrap">
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h3 class="panel-title">Bookings on Your Offers</h3>
+              <small class="muted-note">
+                Sorted by start time. Mark a session Completed after its start time to receive credits.
+              </small>
             </div>
           </div>
 
-          <div class="form-grid" style="margin-bottom:12px">
-            <div class="field">
-              <label for="offer-duration">Duration</label>
-              <select id="offer-duration" class="select">
-                ${DURATIONS.map(
-                  (d) =>
-                    `<option value="${d}" ${Number(draftOfferForm.duration) === d ? 'selected' : ''}>${d} minutes</option>`
-                ).join('')}
-              </select>
+          ${
+            incomingBookings.length === 0
+              ? `
+            <div class="empty-state">
+              <h3>No bookings on your offers yet</h3>
+              <p>When learners book your skill offers, they will appear here.</p>
             </div>
-            <div class="field">
-              <label for="offer-cost">Credit Cost (1–5)</label>
-              <input id="offer-cost" class="input" type="number" min="1" max="5" value="${draftOfferForm.creditCost}" required />
+          `
+              : `
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Booking</th>
+                    <th>Learner</th>
+                    <th>Start Time</th>
+                    <th>Credits</th>
+                    <th>Status</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${incomingBookings
+                    .map((b) => {
+                      const learner = getMemberById(b.learnerId);
+                      const msUntil = new Date(b.startTime).getTime() - now;
+                      const hasStarted = now >= new Date(b.startTime).getTime();
+                      const statusHint =
+                        b.status === 'Booked'
+                          ? `<div><span class="countdown-tag ${hasStarted ? 'countdown-safe' : 'countdown-warn'}">${formatCountdown(msUntil)}</span></div>`
+                          : '';
+                      return `
+                        <tr data-booking-row="${b.id}">
+                          <td>
+                            <strong>${escapeHtml(b.skillTitle)}</strong><br/>
+                            <code>${escapeHtml(b.id)}</code>
+                          </td>
+                          <td>${escapeHtml(learner?.name || 'Unknown')}</td>
+                          <td>${formatDateTime(b.startTime)}${statusHint}</td>
+                          <td>${b.credits} cr</td>
+                          <td><span class="status-badge status-${b.status}">${b.status}</span></td>
+                          <td>
+                            ${
+                              b.status === 'Booked'
+                                ? `<button class="btn ${hasStarted ? 'btn-success' : 'btn-outline'} btn-sm" data-action="complete-booking" data-booking-id="${b.id}">Mark Completed</button>`
+                                : '—'
+                            }
+                          </td>
+                        </tr>
+                      `;
+                    })
+                    .join('')}
+                </tbody>
+              </table>
             </div>
-          </div>
-
-          <div class="field" style="margin-bottom:12px">
-            <label for="offer-desc">Short Description</label>
-            <textarea id="offer-desc" class="textarea" rows="2" placeholder="What will the learner walk away with?">${escapeHtml(draftOfferForm.description)}</textarea>
-          </div>
-
-          <div class="field" style="margin-bottom:14px">
-            <label for="new-slot-input">Available Time Slots (next 7 days)</label>
-            <div style="display:flex;gap:8px;flex-wrap:wrap">
-              <input id="new-slot-input" class="input" style="flex:1;min-width:180px" type="datetime-local" value="${defaultFutureDatetimeLocal(72)}" />
-              <button type="button" class="btn btn-secondary" data-action="add-draft-slot">Add Slot</button>
-            </div>
-            <div class="slot-list">
-              ${
-                draftSlots.length === 0
-                  ? `<small style="color:var(--error);font-weight:700">No slots added yet. Add at least 1 future slot.</small>`
-                  : draftSlots
-                      .map(
-                        (s, idx) => `
-                  <div class="slot-item">
-                    <span>${formatDateTime(s)}</span>
-                    <button type="button" class="btn btn-danger btn-sm" data-action="remove-draft-slot" data-slot-idx="${idx}">Remove</button>
-                  </div>
-                `
-                      )
-                      .join('')
-              }
-            </div>
-          </div>
-
-          <button type="submit" class="btn btn-primary" style="width:100%">Publish Skill Offer</button>
-        </form>
-      </section>
-
-      <section class="panel">
-        <div class="panel-header">
-          <div>
-            <h3 class="panel-title">Bookings on Your Offers</h3>
-            <small class="muted-note">
-              Sorted by start time. Mark a session Completed after its start time to receive credits.
-            </small>
-          </div>
-        </div>
-
-        ${
-          incomingBookings.length === 0
-            ? `
-          <div class="empty-state">
-            <h3>No bookings on your offers yet</h3>
-            <p>When learners book your skill offers, they will appear here.</p>
-          </div>
-        `
-            : `
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Booking</th>
-                  <th>Learner</th>
-                  <th>Start Time</th>
-                  <th>Credits</th>
-                  <th>Status</th>
-                  <th>Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${incomingBookings
-                  .map((b) => {
-                    const learner = getMemberById(b.learnerId);
-                    const msUntil = new Date(b.startTime).getTime() - now;
-                    const hasStarted = now >= new Date(b.startTime).getTime();
-                    const statusHint =
-                      b.status === 'Booked'
-                        ? `<div><span class="countdown-tag ${hasStarted ? 'countdown-safe' : 'countdown-warn'}">${formatCountdown(msUntil)}</span></div>`
-                        : '';
-                    return `
-                      <tr data-booking-row="${b.id}">
-                        <td>
-                          <strong>${escapeHtml(b.skillTitle)}</strong><br/>
-                          <code>${escapeHtml(b.id)}</code>
-                        </td>
-                        <td>${escapeHtml(learner?.name || 'Unknown')}</td>
-                        <td>${formatDateTime(b.startTime)}${statusHint}</td>
-                        <td>${b.credits} cr</td>
-                        <td><span class="status-badge status-${b.status}">${b.status}</span></td>
-                        <td>
-                          ${
-                            b.status === 'Booked'
-                              ? `<button class="btn ${hasStarted ? 'btn-success' : 'btn-outline'} btn-sm" data-action="complete-booking" data-booking-id="${b.id}">Mark Completed</button>`
-                              : '—'
-                          }
-                        </td>
-                      </tr>
-                    `;
-                  })
-                  .join('')}
-              </tbody>
-            </table>
-          </div>
-        `
-        }
-      </section>
+          `
+          }
+        </section>
+      </div>
     </div>
   `;
 }
@@ -754,45 +873,47 @@ function renderMentorDesk(now) {
 function renderLeaderboard() {
   const leaders = getMentorLeaderboard(appState);
   return `
-    <div class="panel">
-      <div class="panel-header">
-        <div>
-          <h3 class="panel-title">Top Mentors Leaderboard</h3>
-          <small class="muted-note">Ranked by completed teaching sessions and time credits earned.</small>
+    <div class="panel-wrap">
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h3 class="panel-title">Top Mentors Leaderboard</h3>
+            <small class="muted-note">Ranked by completed teaching sessions and time credits earned.</small>
+          </div>
         </div>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Rank</th>
-              <th>Member</th>
-              <th>Major</th>
-              <th>Completed Sessions</th>
-              <th>Credits Earned</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${leaders
-              .map(
-                (m, i) => `
+        <div class="table-wrap">
+          <table>
+            <thead>
               <tr>
-                <td><strong>#${i + 1}</strong></td>
-                <td>
-                  <div class="mentor-chip">
-                    <span class="avatar" aria-hidden="true">${initials(m.name)}</span>
-                    <span>${escapeHtml(m.name)}</span>
-                  </div>
-                </td>
-                <td>${escapeHtml(m.major)}</td>
-                <td>${m.completedSessions}</td>
-                <td><strong>${m.creditsEarned} cr</strong></td>
+                <th>Rank</th>
+                <th>Member</th>
+                <th>Major</th>
+                <th>Completed Sessions</th>
+                <th>Credits Earned</th>
               </tr>
-            `
-              )
-              .join('')}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              ${leaders
+                .map(
+                  (m, i) => `
+                <tr>
+                  <td><strong>#${i + 1}</strong></td>
+                  <td>
+                    <div class="mentor-chip">
+                      <span class="avatar" aria-hidden="true">${initials(m.name)}</span>
+                      <span>${escapeHtml(m.name)}</span>
+                    </div>
+                  </td>
+                  <td>${escapeHtml(m.major)}</td>
+                  <td>${m.completedSessions}</td>
+                  <td><strong>${m.creditsEarned} cr</strong></td>
+                </tr>
+              `
+                )
+                .join('')}
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   `;
@@ -804,25 +925,27 @@ function renderBookingModal(now) {
   if (bookingSuccessInfo) {
     return `
       <div class="modal-backdrop" id="modal-backdrop">
-        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
-          <div class="modal-header">
-            <div style="display:flex;align-items:center;gap:10px">
-              <span class="success-check" aria-hidden="true">✓</span>
-              <h3 id="modal-title" style="margin:0">Booking Confirmed</h3>
+        <div class="modal-wrap">
+          <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+            <div class="modal-header">
+              <div style="display:flex;align-items:center;gap:10px">
+                <span class="success-check" aria-hidden="true">✓</span>
+                <h3 id="modal-title" style="margin:0">Booking Confirmed</h3>
+              </div>
+              <button class="alert-close" data-action="close-modal" aria-label="Close modal">&times;</button>
             </div>
-            <button class="alert-close" data-action="close-modal" aria-label="Close modal">&times;</button>
-          </div>
-          <p style="margin:0 0 10px;font-size:14px">
-            Your session <strong>${escapeHtml(bookingSuccessInfo.skillTitle)}</strong> is booked!
-          </p>
-          <p style="margin:0 0 16px;font-size:13px">
-            Booking ID: <code>${escapeHtml(bookingSuccessInfo.bookingId)}</code> •
-            Deducted: <strong>${bookingSuccessInfo.credits} credits</strong> •
-            New Balance: <strong>${bookingSuccessInfo.newBalance} cr</strong>
-          </p>
-          <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
-            <button class="btn btn-outline btn-sm" data-action="go-sessions">View My Sessions</button>
-            <button class="btn btn-primary btn-sm" data-action="close-modal">Done</button>
+            <p style="margin:0 0 10px;font-size:14px">
+              Your session <strong>${escapeHtml(bookingSuccessInfo.skillTitle)}</strong> is locked in.
+            </p>
+            <p style="margin:0 0 16px;font-size:13px">
+              Booking ID: <code>${escapeHtml(bookingSuccessInfo.bookingId)}</code> •
+              Locked: <strong>${bookingSuccessInfo.credits} credits</strong> •
+              New Balance: <strong>${bookingSuccessInfo.newBalance} cr</strong>
+            </p>
+            <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
+              <button class="btn btn-outline btn-sm" data-action="go-sessions">View My Sessions</button>
+              <button class="btn btn-primary btn-sm" data-action="close-modal">Done</button>
+            </div>
           </div>
         </div>
       </div>
@@ -841,49 +964,51 @@ function renderBookingModal(now) {
 
   return `
     <div class="modal-backdrop" id="modal-backdrop">
-      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
-        <div class="modal-header">
-          <h3 id="modal-title" style="margin:0">${escapeHtml(offer.title)}</h3>
-          <button class="alert-close" data-action="close-modal" aria-label="Close modal">&times;</button>
-        </div>
-        <p class="muted-note" style="margin:0 0 8px">
-          Mentor: <strong>${escapeHtml(mentor?.name || 'Unknown')}</strong> • ${offer.duration} min • <strong>${offer.creditCost} credits</strong>
-        </p>
-        <p style="margin:0 0 14px;font-size:13px">
-          Your Balance: <strong>${balance} cr</strong> • Active Bookings: <strong>${activeCount}/${MAX_ACTIVE_BOOKINGS}</strong>
-        </p>
+      <div class="modal-wrap">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+          <div class="modal-header">
+            <h3 id="modal-title" style="margin:0">${escapeHtml(offer.title)}</h3>
+            <button class="alert-close" data-action="close-modal" aria-label="Close modal">&times;</button>
+          </div>
+          <p class="muted-note" style="margin:0 0 8px">
+            Mentor: <strong>${escapeHtml(mentor?.name || 'Unknown')}</strong> • ${offer.duration} min • <strong>${offer.creditCost} credits</strong>
+          </p>
+          <p style="margin:0 0 14px;font-size:13px">
+            Your Balance: <strong>${balance} cr</strong> • Active Bookings: <strong>${activeCount}/${MAX_ACTIVE_BOOKINGS}</strong>
+          </p>
 
-        ${
-          modalError
-            ? `<div class="alert alert-error" style="margin-bottom:12px" role="alert"><span>${escapeHtml(modalError)}</span></div>`
-            : ''
-        }
+          ${
+            modalError
+              ? `<div class="alert alert-error" style="margin-bottom:12px" role="alert"><span>${escapeHtml(modalError)}</span></div>`
+              : ''
+          }
 
-        <div class="section-heading" style="font-size:12px;margin-bottom:8px">
-          Select a Time Slot
+          <div class="section-heading" style="font-size:12px;margin-bottom:8px">
+            Select a Time Slot
+          </div>
+          ${
+            allSlots.length === 0
+              ? `<p class="muted-note">No slots available.</p>`
+              : allSlots
+                  .map((slot) => {
+                    const isPast = new Date(slot.startTime).getTime() <= now;
+                    const taken = Boolean(slot.bookedByBookingId);
+                    return `
+                      <div class="slot-option ${isPast || taken ? 'slot-disabled' : ''}">
+                        <span>${formatDateTime(slot.startTime)}</span>
+                        ${
+                          isPast
+                            ? `<span class="tag tag-past">Past</span>`
+                            : taken
+                            ? `<span class="tag tag-taken">Taken</span>`
+                            : `<button class="btn btn-primary btn-sm" data-action="confirm-book" data-offer-id="${offer.id}" data-slot-id="${slot.id}">Confirm (${offer.creditCost} cr)</button>`
+                        }
+                      </div>
+                    `;
+                  })
+                  .join('')
+          }
         </div>
-        ${
-          allSlots.length === 0
-            ? `<p class="muted-note">No slots available.</p>`
-            : allSlots
-                .map((slot) => {
-                  const isPast = new Date(slot.startTime).getTime() <= now;
-                  const taken = Boolean(slot.bookedByBookingId);
-                  return `
-                    <div class="slot-option ${isPast || taken ? 'slot-disabled' : ''}">
-                      <span>${formatDateTime(slot.startTime)}</span>
-                      ${
-                        isPast
-                          ? `<span class="tag tag-past">Past</span>`
-                          : taken
-                          ? `<span class="tag tag-taken">Taken</span>`
-                          : `<button class="btn btn-primary btn-sm" data-action="confirm-book" data-offer-id="${offer.id}" data-slot-id="${slot.id}">Confirm (${offer.creditCost} cr)</button>`
-                      }
-                    </div>
-                  `;
-                })
-                .join('')
-        }
       </div>
     </div>
   `;
@@ -891,15 +1016,18 @@ function renderBookingModal(now) {
 
 function renderHelpWidget() {
   return `
-    <button
-      class="help-fab"
-      data-action="toggle-help"
-      aria-label="${helpOpen ? 'Close Swap Guide help assistant' : 'Open Swap Guide help assistant'}"
-      aria-expanded="${helpOpen ? 'true' : 'false'}"
-    >
-      <span aria-hidden="true">?</span>
-      <span>Swap Guide</span>
-    </button>
+    <div class="help-fab-wrap">
+      <span class="help-fab-ring" aria-hidden="true"></span>
+      <button
+        class="help-fab"
+        data-action="toggle-help"
+        aria-label="${helpOpen ? 'Close Swap Guide help assistant' : 'Open Swap Guide help assistant'}"
+        aria-expanded="${helpOpen ? 'true' : 'false'}"
+      >
+        <span aria-hidden="true">?</span>
+        <span>Swap Guide</span>
+      </button>
+    </div>
 
     ${
       helpOpen
@@ -910,7 +1038,7 @@ function renderHelpWidget() {
             <h2 class="help-header-title">Swap Guide</h2>
             <p class="help-header-sub">Read-only assistant · Live app rules &amp; data</p>
           </div>
-          <button class="alert-close" style="color:var(--cream)" data-action="close-help" aria-label="Close Swap Guide">&times;</button>
+          <button class="alert-close" data-action="close-help" aria-label="Close Swap Guide">&times;</button>
         </div>
         <div class="help-chips" aria-label="Suggested questions">
           ${SUGGESTED_QUESTIONS.map(
@@ -931,7 +1059,6 @@ function renderHelpWidget() {
   `;
 }
 
-// Plain-text rendering for chat messages (no innerHTML for message text)
 function populateHelpMessages() {
   const container = document.getElementById('help-messages');
   if (!container) return;
@@ -1016,6 +1143,115 @@ function animateBalanceCounters(targetBalance) {
   requestAnimationFrame(tick);
 }
 
+function playCreditTransferAnimation(transfer) {
+  if (!transfer || prefersReducedMotion() || transfer.amount <= 0) return;
+  const balancePill = document.getElementById('header-balance-pill');
+  if (!balancePill) return;
+  const headerRect = balancePill.getBoundingClientRect();
+
+  let startX = headerRect.left + headerRect.width / 2;
+  let startY = headerRect.top + headerRect.height / 2;
+  let endX = startX;
+  let endY = startY;
+  let label = `${transfer.amount} cr`;
+
+  if (transfer.kind === 'book') {
+    // Leaves header balance and locks into the session modal/center
+    const modal = document.querySelector('.modal') || document.getElementById('tab-content');
+    const targetRect = modal ? modal.getBoundingClientRect() : headerRect;
+    endX = targetRect.left + targetRect.width / 2;
+    endY = targetRect.top + 48;
+    label = `-${transfer.amount} cr`;
+  } else if (transfer.kind === 'cancel' || transfer.kind === 'complete') {
+    // Refund or mentor payout flies into header balance
+    const src = transfer.sourceRect || headerRect;
+    startX = src.left + src.width / 2;
+    startY = src.top + src.height / 2;
+    endX = headerRect.left + headerRect.width / 2;
+    endY = headerRect.top + headerRect.height / 2;
+    label = `+${transfer.amount} cr`;
+  }
+
+  const token = document.createElement('div');
+  token.className = 'flying-token';
+  token.setAttribute('aria-hidden', 'true');
+  token.textContent = label;
+  token.style.left = `${startX}px`;
+  token.style.top = `${startY}px`;
+  document.body.appendChild(token);
+
+  const dx = endX - startX;
+  const dy = endY - startY;
+  const anim = runMotion(
+    token,
+    {
+      transform: ['translate(-50%, -50%) scale(0.9)', `translate(${dx}px, ${dy}px) scale(1.05)`],
+      opacity: [1, 0],
+    },
+    { duration: 0.48, easing: 'ease-out' }
+  );
+
+  if (anim && anim.finished) {
+    anim.finished.then(() => token.remove()).catch(() => token.remove());
+  } else {
+    setTimeout(() => token.remove(), 500);
+  }
+}
+
+function stopGridPulseLoop() {
+  if (gridPulseFrameId !== null) {
+    cancelAnimationFrame(gridPulseFrameId);
+    gridPulseFrameId = null;
+  }
+}
+
+function startGridPulseLoop() {
+  stopGridPulseLoop();
+  if (prefersReducedMotion() || document.hidden || !heroVisible || activeTab !== 'marketplace') {
+    return;
+  }
+  const pulses = Array.from(document.querySelectorAll('[data-grid-pulse]'));
+  if (pulses.length === 0) return;
+
+  const startTime = performance.now();
+  function frame(now) {
+    if (prefersReducedMotion() || document.hidden || !heroVisible || activeTab !== 'marketplace') {
+      stopGridPulseLoop();
+      return;
+    }
+    const elapsed = (now - startTime) / 1000;
+    pulses.forEach((circle, idx) => {
+      const pos = GRID_NODE_COORDS[idx];
+      if (!pos) return;
+      const t = (elapsed * 0.45 + idx * 0.17) % 1;
+      const cx = GRID_HUB.x + (pos.x - GRID_HUB.x) * t;
+      const cy = GRID_HUB.y + (pos.y - GRID_HUB.y) * t;
+      circle.setAttribute('cx', cx.toFixed(1));
+      circle.setAttribute('cy', cy.toFixed(1));
+    });
+    gridPulseFrameId = requestAnimationFrame(frame);
+  }
+  gridPulseFrameId = requestAnimationFrame(frame);
+}
+
+function setupHeroObserver() {
+  if (heroObserver) {
+    heroObserver.disconnect();
+    heroObserver = null;
+  }
+  const heroWrap = document.getElementById('hero-wrap');
+  if (!heroWrap || typeof IntersectionObserver === 'undefined') return;
+  heroObserver = new IntersectionObserver(
+    (entries) => {
+      heroVisible = entries[0] ? entries[0].isIntersecting : true;
+      if (heroVisible) startGridPulseLoop();
+      else stopGridPulseLoop();
+    },
+    { threshold: 0.05 }
+  );
+  heroObserver.observe(heroWrap);
+}
+
 function applyAnimations(activeBalance) {
   const reduced = prefersReducedMotion();
 
@@ -1041,28 +1277,54 @@ function applyAnimations(activeBalance) {
     prevIndicatorRect = { left: nextLeft, width: nextWidth };
   }
 
-  // 2. Hero exchange loop token (travels once on load, off when reduced motion is on)
-  const tokenEl = document.getElementById('credit-token');
-  const loopEl = document.getElementById('exchange-loop');
-  if (tokenEl && loopEl && !hasPlayedHeroToken) {
-    hasPlayedHeroToken = true;
+  // 2. Hero Skill Exchange Grid link draw-in & single glitch on title (<1s)
+  if (activeTab === 'marketplace' && !hasPlayedHeroIntro) {
+    hasPlayedHeroIntro = true;
     if (!reduced) {
-      const travelX = Math.max(120, loopEl.offsetWidth - 38);
-      runMotion(
-        tokenEl,
-        {
-          transform: ['translateX(0px) scale(0.9)', `translateX(${travelX}px) scale(1.05)`, 'translateX(0px) scale(1)'],
-          opacity: [0.9, 1, 1],
-        },
-        { duration: 1.4, easing: 'ease-in-out' }
-      );
+      const heroTitle = document.getElementById('hero-title');
+      if (heroTitle) {
+        runMotion(
+          heroTitle,
+          {
+            transform: ['translateX(0px)', 'translateX(-3px)', 'translateX(2px)', 'translateX(0px)'],
+            opacity: [1, 0.75, 1],
+          },
+          { duration: 0.45, easing: 'ease-out' }
+        );
+      }
+      const links = document.querySelectorAll('[data-grid-link]');
+      links.forEach((line, idx) => {
+        const x1 = Number(line.getAttribute('x1'));
+        const y1 = Number(line.getAttribute('y1'));
+        const x2 = Number(line.getAttribute('x2'));
+        const y2 = Number(line.getAttribute('y2'));
+        const len = Math.hypot(x2 - x1, y2 - y1);
+        line.style.strokeDasharray = `${len}`;
+        line.style.strokeDashoffset = `${len}`;
+        runMotion(
+          line,
+          { strokeDashoffset: [len, 0] },
+          { duration: 0.45, delay: idx * 0.05, easing: 'ease-out' }
+        );
+      });
     }
   }
 
-  // 3. Page transition on tab switch
+  setupHeroObserver();
+  startGridPulseLoop();
+
+  // 3. Scan-line wipe between pages
   const tabContent = document.getElementById('tab-content');
   if (tabContent && prevTab !== activeTab) {
     prevTab = activeTab;
+    const scanEl = document.getElementById('scan-wipe');
+    if (scanEl && !reduced) {
+      runMotion(
+        scanEl,
+        { opacity: [0.85, 0], transform: ['translateY(-100%)', 'translateY(100%)'] },
+        { duration: 0.28, easing: 'ease-out' }
+      );
+    }
     runMotion(
       tabContent,
       { opacity: [0, 1], transform: ['translateY(6px)', 'translateY(0px)'] },
@@ -1070,9 +1332,9 @@ function applyAnimations(activeBalance) {
     );
   }
 
-  // 4. Offer cards stagger on initial load, smooth fade/slide on filter/sort
+  // 4. Offer cards stagger on initial load, smooth move on filter/sort
   if (activeTab === 'marketplace') {
-    const cards = Array.from(document.querySelectorAll('#marketplace-grid .card'));
+    const cards = Array.from(document.querySelectorAll('#marketplace-grid .card-wrap'));
     if (cards.length > 0 && !hasStaggeredCards) {
       hasStaggeredCards = true;
       if (!reduced) {
@@ -1113,7 +1375,20 @@ function applyAnimations(activeBalance) {
     }
   }
 
-  // 6. Toast slide-in
+  // 6. Short shake on blocked action
+  if (shouldShakeError) {
+    shouldShakeError = false;
+    const target = document.querySelector('.modal') || document.querySelector('.alert-error');
+    if (target) {
+      runMotion(
+        target,
+        { transform: ['translateX(0px)', 'translateX(-6px)', 'translateX(6px)', 'translateX(-4px)', 'translateX(0px)'] },
+        { duration: 0.26, easing: 'ease-out' }
+      );
+    }
+  }
+
+  // 7. Toast slide-in
   const toastEl = document.querySelector('.alert[role="status"]');
   if (toastEl) {
     runMotion(
@@ -1123,7 +1398,7 @@ function applyAnimations(activeBalance) {
     );
   }
 
-  // 7. Smooth status change row highlight in My Sessions / Mentor Desk
+  // 8. Smooth status change row highlight
   if (lastChangedBookingId) {
     const row = document.querySelector(`[data-booking-row="${lastChangedBookingId}"]`);
     lastChangedBookingId = null;
@@ -1136,7 +1411,12 @@ function applyAnimations(activeBalance) {
     }
   }
 
-  // 8. Balance counter
+  // 9. Credit transfer animation + balance counter
+  if (pendingTransferAnim) {
+    const t = pendingTransferAnim;
+    pendingTransferAnim = null;
+    playCreditTransferAnimation(t);
+  }
   animateBalanceCounters(activeBalance);
 }
 
@@ -1158,6 +1438,7 @@ function render() {
 
   const root = document.getElementById('app');
   root.innerHTML = `
+    <div class="scan-wipe" id="scan-wipe" aria-hidden="true"></div>
     <header class="topbar">
       <div class="topbar-inner">
         <div class="brand">
@@ -1180,7 +1461,7 @@ function render() {
                 .join('')}
             </select>
           </div>
-          <span class="pill" title="Current Wallet Balance" data-balance-counter="${balance}" data-balance-suffix="CR">${balance} CR</span>
+          <span class="pill" id="header-balance-pill" title="Current Wallet Balance" data-balance-counter="${balance}" data-balance-suffix="CR">${balance} CR</span>
           <span class="pill pill-indigo" title="Active Learner Bookings">${activeBookings}/${MAX_ACTIVE_BOOKINGS} Active</span>
           <button class="btn btn-header btn-sm" data-action="reset-demo">Reset Demo</button>
         </div>
@@ -1192,7 +1473,7 @@ function render() {
             Marketplace <span class="nav-badge">${appState.offers.length}</span>
           </button>
           <button class="nav-tab ${activeTab === 'wallet' ? 'active' : ''}" data-tab="wallet">
-            Credit Wallet <span class="nav-badge">${balance} cr</span>
+            Wallet <span class="nav-badge">${balance} cr</span>
           </button>
           <button class="nav-tab ${activeTab === 'sessions' ? 'active' : ''}" data-tab="sessions">
             My Sessions <span class="nav-badge">${activeBookings}</span>
@@ -1209,37 +1490,7 @@ function render() {
     </header>
 
     <main class="container">
-      <section class="hero-banner" aria-label="SkillSwap overview">
-        <div class="hero-left">
-          <h2>Teach one hour. Learn one hour. Keep every credit honest.</h2>
-          <p>Signed in as <strong>${escapeHtml(activeMember.name)}</strong> (${escapeHtml(activeMember.major)}) · ${apiAvailable ? 'Synced with server' : 'Local browser mode'}</p>
-          <span class="roll-chip">Roll No: 2601040047</span>
-        </div>
-
-        <div class="exchange-loop" id="exchange-loop" aria-label="SkillSwap credit exchange loop">
-          <span class="credit-token" id="credit-token" aria-hidden="true">1</span>
-          <span class="loop-step">Teach</span>
-          <span class="loop-arrow" aria-hidden="true">→</span>
-          <span class="loop-step">Earn credits</span>
-          <span class="loop-arrow" aria-hidden="true">→</span>
-          <span class="loop-step">Learn</span>
-        </div>
-
-        <div class="hero-stats">
-          <div class="hero-stat">
-            <span class="hero-stat-val" data-balance-counter="${balance}" data-balance-suffix="cr">${balance} cr</span>
-            <span class="hero-stat-lbl">Balance</span>
-          </div>
-          <div class="hero-stat">
-            <span class="hero-stat-val">${appState.offers.length}</span>
-            <span class="hero-stat-lbl">Offers</span>
-          </div>
-          <div class="hero-stat">
-            <span class="hero-stat-val">${activeBookings}/${MAX_ACTIVE_BOOKINGS}</span>
-            <span class="hero-stat-lbl">Booked</span>
-          </div>
-        </div>
-      </section>
+      ${activeTab === 'marketplace' ? renderSkillExchangeHero(activeMember, balance, activeBookings, now) : ''}
 
       ${
         alertMsg
@@ -1293,7 +1544,13 @@ async function submitHelpQuestion(rawQuestion) {
   if (input) input.focus();
 }
 
-// Keyboard support (Escape closes Help drawer or Booking modal)
+// Pause grid pulse loop when tab is hidden
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) stopGridPulseLoop();
+  else startGridPulseLoop();
+});
+
+// Keyboard support (Escape closes modals/drawer; Enter/Space activates SVG grid nodes)
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (bookingModalOfferId || bookingSuccessInfo) {
@@ -1303,6 +1560,18 @@ document.addEventListener('keydown', (e) => {
       render();
     } else if (helpOpen) {
       helpOpen = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.key === 'Enter' || e.key === ' ') {
+    const gridNode = e.target.closest('[data-action="toggle-grid-category"]');
+    if (gridNode && gridNode.tagName.toLowerCase() === 'g') {
+      e.preventDefault();
+      const sector = gridNode.dataset.sector || 'All';
+      filters.category = filters.category === sector ? 'All' : sector;
+      shouldAnimateCardsFilter = true;
       render();
     }
   }
@@ -1403,6 +1672,7 @@ document.addEventListener('click', async (e) => {
         credits: res.booking.credits,
         newBalance: newBal,
       };
+      pendingTransferAnim = { kind: 'book', amount: res.booking.credits };
       shouldAnimateModal = true;
       setAlert(
         'success',
@@ -1410,11 +1680,13 @@ document.addEventListener('click', async (e) => {
       );
     } else {
       modalError = res.error;
+      shouldShakeError = true;
       setAlert('error', res.error);
     }
     render();
   } else if (action === 'cancel-booking') {
     const bookingId = actionEl.dataset.bookingId;
+    const sourceRect = actionEl.getBoundingClientRect();
     const res = apiAvailable
       ? await apiPost(`/api/bookings/${encodeURIComponent(bookingId)}/cancel`, {
           memberId: appState.activeMemberId,
@@ -1426,11 +1698,15 @@ document.addEventListener('click', async (e) => {
       const newestTx = getMemberLedger(appState, appState.activeMemberId)[0];
       lastHighlightedTxId = newestTx ? newestTx.id : null;
       lastChangedBookingId = bookingId;
+      if (res.refundAmount > 0) {
+        pendingTransferAnim = { kind: 'cancel', amount: res.refundAmount, sourceRect };
+      }
       setAlert(
         'success',
         `Session cancelled. ${res.isFullRefund ? 'Full' : '50%'} refund of ${res.refundAmount} credit(s) added to your wallet and the slot is open again.`
       );
     } else {
+      shouldShakeError = true;
       setAlert('error', res.error);
     }
     render();
@@ -1453,11 +1729,14 @@ document.addEventListener('click', async (e) => {
       lastChangedBookingId = bookingId;
       setAlert('success', `Thank you! Your ${score}-star rating has been recorded.`);
     } else {
+      shouldShakeError = true;
       setAlert('error', res.error);
     }
     render();
   } else if (action === 'complete-booking') {
     const bookingId = actionEl.dataset.bookingId;
+    const sourceRect = actionEl.getBoundingClientRect();
+    const bookingObj = appState.bookings.find((b) => b.id === bookingId);
     const res = apiAvailable
       ? await apiPost(`/api/bookings/${encodeURIComponent(bookingId)}/complete`, {
           mentorId: appState.activeMemberId,
@@ -1469,8 +1748,12 @@ document.addEventListener('click', async (e) => {
       const newestTx = getMemberLedger(appState, appState.activeMemberId)[0];
       lastHighlightedTxId = newestTx ? newestTx.id : null;
       lastChangedBookingId = bookingId;
+      if (bookingObj && bookingObj.credits > 0) {
+        pendingTransferAnim = { kind: 'complete', amount: bookingObj.credits, sourceRect };
+      }
       setAlert('success', 'Session marked Completed! Credits have been transferred to your wallet.');
     } else {
+      shouldShakeError = true;
       setAlert('error', res.error);
     }
     render();
@@ -1484,8 +1767,9 @@ document.addEventListener('click', async (e) => {
     const idx = Number(actionEl.dataset.slotIdx);
     draftSlots = draftSlots.filter((_, i) => i !== idx);
     render();
-  } else if (action === 'pick-sector') {
-    filters.category = actionEl.dataset.sector || 'All';
+  } else if (action === 'toggle-grid-category') {
+    const sector = actionEl.dataset.sector || 'All';
+    filters.category = filters.category === sector ? 'All' : sector;
     shouldAnimateCardsFilter = true;
     render();
   } else if (action === 'export-csv') {
@@ -1618,6 +1902,7 @@ document.addEventListener('submit', async (e) => {
       draftSlots = [defaultFutureDatetimeLocal(24), defaultFutureDatetimeLocal(48)];
       setAlert('success', `Skill offer "${res.offer.title}" published to the Marketplace!`);
     } else {
+      shouldShakeError = true;
       setAlert('error', res.error);
     }
     render();
