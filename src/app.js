@@ -80,6 +80,39 @@ function defaultFutureDatetimeLocal(hoursAhead = 24) {
   )}:${pad(d.getMinutes())}`;
 }
 
+let apiAvailable = false;
+
+async function apiPost(path, body = {}) {
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    return { ok: false, error: data.error || 'Request failed.' };
+  }
+  return { ok: true, ...data };
+}
+
+async function initBackendSync() {
+  try {
+    const health = await fetch('/api/health');
+    if (!health.ok) return;
+    const stateRes = await fetch('/api/state');
+    if (!stateRes.ok) return;
+    const data = await stateRes.json();
+    if (data && data.state) {
+      apiAvailable = true;
+      appState = data.state;
+      saveState(appState);
+      render();
+    }
+  } catch {
+    // Running statically (e.g., GitHub Pages) — stay in localStorage mode
+  }
+}
+
 // Application UI state
 let appState = loadState();
 let activeTab = 'marketplace';
@@ -842,7 +875,7 @@ function render() {
 }
 
 // Event Delegation
-document.addEventListener('click', (e) => {
+document.addEventListener('click', async (e) => {
   const tabBtn = e.target.closest('[data-tab]');
   if (tabBtn) {
     activeTab = tabBtn.dataset.tab;
@@ -873,8 +906,16 @@ document.addEventListener('click', (e) => {
     localStorage.setItem(THEME_KEY, currentTheme);
     render();
   } else if (action === 'reset-demo') {
-    appState = createSeedState();
-    saveState(appState);
+    if (apiAvailable) {
+      const res = await apiPost('/api/reset');
+      if (res.ok) {
+        appState = res.state;
+        saveState(appState);
+      }
+    } else {
+      appState = createSeedState();
+      saveState(appState);
+    }
     bookingModalOfferId = null;
     modalError = null;
     setAlert('success', 'Demo data has been reset to its initial state.');
@@ -888,15 +929,14 @@ document.addEventListener('click', (e) => {
     modalError = null;
     render();
   } else if (action === 'confirm-book') {
-    const res = bookSession(
-      appState,
-      {
-        memberId: appState.activeMemberId,
-        offerId: actionEl.dataset.offerId,
-        slotId: actionEl.dataset.slotId,
-      },
-      now
-    );
+    const payload = {
+      memberId: appState.activeMemberId,
+      offerId: actionEl.dataset.offerId,
+      slotId: actionEl.dataset.slotId,
+    };
+    const res = apiAvailable
+      ? await apiPost('/api/bookings', payload)
+      : bookSession(appState, payload, now);
     if (res.ok) {
       appState = res.state;
       saveState(appState);
@@ -913,11 +953,12 @@ document.addEventListener('click', (e) => {
     }
     render();
   } else if (action === 'cancel-booking') {
-    const res = cancelBooking(
-      appState,
-      { memberId: appState.activeMemberId, bookingId: actionEl.dataset.bookingId },
-      now
-    );
+    const bookingId = actionEl.dataset.bookingId;
+    const res = apiAvailable
+      ? await apiPost(`/api/bookings/${encodeURIComponent(bookingId)}/cancel`, {
+          memberId: appState.activeMemberId,
+        })
+      : cancelBooking(appState, { memberId: appState.activeMemberId, bookingId }, now);
     if (res.ok) {
       appState = res.state;
       saveState(appState);
@@ -930,29 +971,33 @@ document.addEventListener('click', (e) => {
     }
     render();
   } else if (action === 'rate-booking') {
-    const res = rateBooking(
-      appState,
-      {
-        memberId: appState.activeMemberId,
-        bookingId: actionEl.dataset.bookingId,
-        score: Number(actionEl.dataset.score),
-      },
-      now
-    );
+    const bookingId = actionEl.dataset.bookingId;
+    const score = Number(actionEl.dataset.score);
+    const res = apiAvailable
+      ? await apiPost(`/api/bookings/${encodeURIComponent(bookingId)}/rate`, {
+          memberId: appState.activeMemberId,
+          score,
+        })
+      : rateBooking(
+          appState,
+          { memberId: appState.activeMemberId, bookingId, score },
+          now
+        );
     if (res.ok) {
       appState = res.state;
       saveState(appState);
-      setAlert('success', `Thank you! Your ${actionEl.dataset.score}-star rating has been recorded.`);
+      setAlert('success', `Thank you! Your ${score}-star rating has been recorded.`);
     } else {
       setAlert('error', res.error);
     }
     render();
   } else if (action === 'complete-booking') {
-    const res = completeBooking(
-      appState,
-      { mentorId: appState.activeMemberId, bookingId: actionEl.dataset.bookingId },
-      now
-    );
+    const bookingId = actionEl.dataset.bookingId;
+    const res = apiAvailable
+      ? await apiPost(`/api/bookings/${encodeURIComponent(bookingId)}/complete`, {
+          mentorId: appState.activeMemberId,
+        })
+      : completeBooking(appState, { mentorId: appState.activeMemberId, bookingId }, now);
     if (res.ok) {
       appState = res.state;
       saveState(appState);
@@ -978,9 +1023,15 @@ document.addEventListener('click', (e) => {
   }
 });
 
-document.addEventListener('change', (e) => {
+document.addEventListener('change', async (e) => {
   if (e.target.id === 'member-switcher') {
-    appState = { ...appState, activeMemberId: e.target.value };
+    const memberId = e.target.value;
+    if (apiAvailable) {
+      const res = await apiPost('/api/active-member', { memberId });
+      if (res.ok) appState = res.state;
+    } else {
+      appState = { ...appState, activeMemberId: memberId };
+    }
     saveState(appState);
     bookingModalOfferId = null;
     modalError = null;
@@ -1023,23 +1074,22 @@ document.addEventListener('input', (e) => {
   }
 });
 
-document.addEventListener('submit', (e) => {
+document.addEventListener('submit', async (e) => {
   if (e.target.id === 'create-offer-form') {
     e.preventDefault();
-    const res = createOffer(
-      appState,
-      {
-        mentorId: appState.activeMemberId,
-        title: draftOfferForm.title,
-        category: draftOfferForm.category,
-        level: draftOfferForm.level,
-        duration: draftOfferForm.duration,
-        creditCost: draftOfferForm.creditCost,
-        description: draftOfferForm.description,
-        slotTimes: draftSlots,
-      },
-      Date.now()
-    );
+    const payload = {
+      mentorId: appState.activeMemberId,
+      title: draftOfferForm.title,
+      category: draftOfferForm.category,
+      level: draftOfferForm.level,
+      duration: draftOfferForm.duration,
+      creditCost: draftOfferForm.creditCost,
+      description: draftOfferForm.description,
+      slotTimes: draftSlots,
+    };
+    const res = apiAvailable
+      ? await apiPost('/api/offers', payload)
+      : createOffer(appState, payload, Date.now());
     if (res.ok) {
       appState = res.state;
       saveState(appState);
@@ -1060,5 +1110,6 @@ document.addEventListener('submit', (e) => {
   }
 });
 
-// Initial render
+// Initial render + detect backend if running via `node server.js`
 render();
+initBackendSync();

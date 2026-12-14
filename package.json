@@ -1,0 +1,10 @@
+{
+  "name": "skillswap",
+  "version": "1.0.0",
+  "description": "SkillSwap — Peer Skill Exchange & Time-Credit Platform (PWIOI ID: 2601040047)",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test tests/*.test.js"
+  }
+}
