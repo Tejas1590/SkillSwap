@@ -18,9 +18,32 @@ import {
   rateBooking,
 } from './engine.js';
 import { createSeedState } from './seed.js';
+import { askAssistant } from './assistant.js';
 
 const STORAGE_KEY = 'skillswap_state_v1';
-const THEME_KEY = 'skillswap_theme_v1';
+
+function prefersReducedMotion() {
+  return (
+    typeof window !== 'undefined' &&
+    window.matchMedia &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
+function getMotionApi() {
+  return typeof window !== 'undefined' && window.Motion ? window.Motion : null;
+}
+
+function runMotion(el, keyframes, options) {
+  if (!el || prefersReducedMotion()) return null;
+  const M = getMotionApi();
+  if (!M || typeof M.animate !== 'function') return null;
+  try {
+    return M.animate(el, keyframes, options);
+  } catch {
+    return null;
+  }
+}
 
 function loadState() {
   try {
@@ -106,6 +129,7 @@ async function initBackendSync() {
       apiAvailable = true;
       appState = data.state;
       saveState(appState);
+      prevBalance = getMemberBalance(appState, appState.activeMemberId);
       render();
     }
   } catch {
@@ -116,9 +140,21 @@ async function initBackendSync() {
 // Application UI state
 let appState = loadState();
 let activeTab = 'marketplace';
-let alertMsg = null; // { type: 'success' | 'error', text: string }
+let alertMsg = null; // { type: 'success' | 'error' | 'warning', text: string }
 let bookingModalOfferId = null;
+let bookingSuccessInfo = null; // { bookingId, skillTitle, credits, newBalance }
 let modalError = null;
+
+// Motion tracking state
+let hasPlayedHeroToken = false;
+let hasStaggeredCards = false;
+let prevTab = activeTab;
+let prevIndicatorRect = null;
+let prevBalance = getMemberBalance(appState, appState.activeMemberId);
+let lastHighlightedTxId = null;
+let lastChangedBookingId = null;
+let shouldAnimateModal = false;
+let shouldAnimateCardsFilter = false;
 
 // Marketplace filters
 let filters = {
@@ -139,16 +175,30 @@ let draftOfferForm = {
   description: '',
 };
 
-// Theme setup (defaults to Deep Space Sci-Fi HUD)
-let currentTheme = localStorage.getItem(THEME_KEY) || 'dark';
-document.documentElement.setAttribute('data-theme', currentTheme);
+// Swap Guide (Help Assistant) state
+let helpOpen = false;
+let helpTyping = false;
+let helpMessages = [
+  {
+    role: 'bot',
+    text: 'Hi! I am Swap Guide, your read-only SkillSwap assistant. Ask me about credits, the 2-hour refund rule, why a booking is blocked, or skill suggestions.',
+    actions: [],
+  },
+];
+
+const SUGGESTED_QUESTIONS = [
+  'What is my balance and refund?',
+  'How does the 2-hour refund rule work?',
+  'Why might a booking be blocked?',
+  'Suggest beginner offers under 3 cr',
+];
 
 function formatCountdown(msUntil) {
-  if (msUntil <= 0) return 'STARTED';
+  if (msUntil <= 0) return 'Started';
   const totalMins = Math.floor(msUntil / 60000);
   const hrs = Math.floor(totalMins / 60);
   const mins = totalMins % 60;
-  return `T-${String(hrs).padStart(2, '0')}h ${String(mins).padStart(2, '0')}m`;
+  return `${hrs}h ${String(mins).padStart(2, '0')}m left`;
 }
 
 function setAlert(type, text) {
@@ -195,7 +245,7 @@ function renderOfferCard(offer, now) {
       : '★ New';
 
   return `
-    <article class="card">
+    <article class="card" data-offer-card="${offer.id}">
       <div>
         <div class="card-header">
           <h3 class="card-title">${escapeHtml(offer.title)}</h3>
@@ -204,7 +254,7 @@ function renderOfferCard(offer, now) {
         <p class="card-desc">${escapeHtml(offer.description)}</p>
         <div class="tags">
           <span class="tag">${escapeHtml(offer.category)}</span>
-          <span class="tag tag-level-${offer.level}">${offer.level}</span>
+          <span class="tag tag-indigo">${offer.level}</span>
           <span class="tag">${offer.duration} min</span>
           <span class="tag">${ratingLabel}</span>
           ${
@@ -212,21 +262,19 @@ function renderOfferCard(offer, now) {
               ? `<span class="tag tag-booked">Fully Booked</span>`
               : `<span class="tag">${openSlots.length} open slot${openSlots.length === 1 ? '' : 's'}</span>`
           }
-          ${isOwnOffer ? `<span class="tag">Your Offer</span>` : ''}
+          ${isOwnOffer ? `<span class="tag tag-taken">Your Offer</span>` : ''}
         </div>
       </div>
       <div class="card-meta">
         <div class="mentor-chip">
-          <span class="avatar" style="background:${mentor?.avatarColor || '#4f46e5'}">
-            ${initials(mentor?.name || 'M')}
-          </span>
+          <span class="avatar" aria-hidden="true">${initials(mentor?.name || 'M')}</span>
           <span>${escapeHtml(mentor?.name || 'Unknown')}</span>
         </div>
         ${
           isOwnOffer
-            ? `<button class="btn btn-secondary btn-sm" disabled title="You cannot book your own offer">Your Offer</button>`
+            ? `<button class="btn btn-outline btn-sm" disabled title="You cannot book your own offer">Your Offer</button>`
             : isFullyBooked
-            ? `<button class="btn btn-secondary btn-sm" disabled>Fully Booked</button>`
+            ? `<button class="btn btn-outline btn-sm" disabled>Fully Booked</button>`
             : `<button class="btn btn-primary btn-sm" data-action="open-book" data-offer-id="${offer.id}">Book Session</button>`
         }
       </div>
@@ -268,11 +316,11 @@ function renderMarketplace(now) {
   }));
 
   return `
-    <section class="sector-pulse" aria-label="Skill sector telemetry">
-      <span class="sector-pulse-title">Skill Sector Pulse</span>
+    <section class="sector-pulse" aria-label="Skill category filters">
+      <span class="sector-pulse-title">Skill Categories</span>
       <div class="sector-chips">
         <button class="sector-chip ${filters.category === 'All' ? 'active' : ''}" data-action="pick-sector" data-sector="All">
-          ALL (${appState.offers.length})
+          All (${appState.offers.length})
         </button>
         ${sectorCounts
           .map(
@@ -290,7 +338,7 @@ function renderMarketplace(now) {
       recommended.length > 0
         ? `
       <section class="rec-strip">
-        <h3 class="section-heading">Neural Match // Recommended for You</h3>
+        <h3 class="section-heading">Recommended for You</h3>
         <div class="grid-cards">
           ${recommended.map((o) => renderOfferCard(o, now)).join('')}
         </div>
@@ -344,7 +392,7 @@ function renderMarketplace(now) {
       </div>
     `
         : `
-      <div class="grid-cards">
+      <div class="grid-cards" id="marketplace-grid">
         ${filtered.map((o) => renderOfferCard(o, now)).join('')}
       </div>
     `
@@ -368,7 +416,7 @@ function renderWallet() {
     <div class="stats-grid">
       <div class="stat-card">
         <div class="stat-card-label">Current Balance</div>
-        <div class="stat-card-value">${balance} cr</div>
+        <div class="stat-card-value" data-balance-counter="${balance}">${balance} cr</div>
       </div>
       <div class="stat-card">
         <div class="stat-card-label">Starting Credits</div>
@@ -388,7 +436,7 @@ function renderWallet() {
       <div class="panel-header">
         <div>
           <h3 class="panel-title">Credit Ledger — ${escapeHtml(member.name)}</h3>
-          <small style="color:var(--text-muted)">
+          <small class="muted-note">
             Reconciliation: ${member.startingCredits} (starting) + (${ledgerSum >= 0 ? '+' : ''}${ledgerSum} ledger sum) = <strong>${balance} credits</strong>
           </small>
         </div>
@@ -419,7 +467,7 @@ function renderWallet() {
               ${ledger
                 .map(
                   (tx) => `
-                <tr>
+                <tr class="${tx.id === lastHighlightedTxId ? 'row-highlight' : ''}">
                   <td>${formatDateTime(tx.date)}</td>
                   <td style="text-transform:capitalize;font-weight:600">${escapeHtml(tx.type)}</td>
                   <td>${escapeHtml(tx.description)}</td>
@@ -452,7 +500,7 @@ function renderMySessions(now) {
       <div class="panel-header">
         <div>
           <h3 class="panel-title">My Learning Sessions</h3>
-          <small style="color:var(--text-muted)">
+          <small class="muted-note">
             Active bookings: ${getActiveBookingsCount(appState, memberId)} / ${MAX_ACTIVE_BOOKINGS}. Cancel ≥2h before start for a 100% refund, or &lt;2h for a 50% refund (rounded down).
           </small>
         </div>
@@ -494,7 +542,7 @@ function renderMySessions(now) {
                     countdownHtml = `
                       <div>
                         <span class="countdown-tag ${fullRefund ? 'countdown-safe' : 'countdown-warn'}">
-                          ${formatCountdown(msUntil)} · ${fullRefund ? '100% REFUND SHIELD' : '50% DECAY PROTOCOL'}
+                          ${formatCountdown(msUntil)} · ${fullRefund ? '100% refund' : '50% refund'}
                         </span>
                       </div>
                     `;
@@ -521,7 +569,7 @@ function renderMySessions(now) {
                   }
 
                   return `
-                    <tr>
+                    <tr data-booking-row="${b.id}">
                       <td><code>${escapeHtml(b.id)}</code></td>
                       <td><strong>${escapeHtml(b.skillTitle)}</strong></td>
                       <td>${escapeHtml(mentor?.name || 'Unknown')}</td>
@@ -604,15 +652,15 @@ function renderMentorDesk(now) {
           </div>
 
           <div class="field" style="margin-bottom:14px">
-            <label>Available Time Slots (next 7 days)</label>
-            <div style="display:flex;gap:8px">
-              <input id="new-slot-input" class="input" type="datetime-local" value="${defaultFutureDatetimeLocal(72)}" />
+            <label for="new-slot-input">Available Time Slots (next 7 days)</label>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <input id="new-slot-input" class="input" style="flex:1;min-width:180px" type="datetime-local" value="${defaultFutureDatetimeLocal(72)}" />
               <button type="button" class="btn btn-secondary" data-action="add-draft-slot">Add Slot</button>
             </div>
             <div class="slot-list">
               ${
                 draftSlots.length === 0
-                  ? `<small style="color:var(--danger)">No slots added yet. Add at least 1 future slot.</small>`
+                  ? `<small style="color:var(--error);font-weight:700">No slots added yet. Add at least 1 future slot.</small>`
                   : draftSlots
                       .map(
                         (s, idx) => `
@@ -635,7 +683,7 @@ function renderMentorDesk(now) {
         <div class="panel-header">
           <div>
             <h3 class="panel-title">Bookings on Your Offers</h3>
-            <small style="color:var(--text-muted)">
+            <small class="muted-note">
               Sorted by start time. Mark a session Completed after its start time to receive credits.
             </small>
           </div>
@@ -666,21 +714,26 @@ function renderMentorDesk(now) {
                 ${incomingBookings
                   .map((b) => {
                     const learner = getMemberById(b.learnerId);
+                    const msUntil = new Date(b.startTime).getTime() - now;
                     const hasStarted = now >= new Date(b.startTime).getTime();
+                    const statusHint =
+                      b.status === 'Booked'
+                        ? `<div><span class="countdown-tag ${hasStarted ? 'countdown-safe' : 'countdown-warn'}">${formatCountdown(msUntil)}</span></div>`
+                        : '';
                     return `
-                      <tr>
+                      <tr data-booking-row="${b.id}">
                         <td>
                           <strong>${escapeHtml(b.skillTitle)}</strong><br/>
                           <code>${escapeHtml(b.id)}</code>
                         </td>
                         <td>${escapeHtml(learner?.name || 'Unknown')}</td>
-                        <td>${formatDateTime(b.startTime)}${countdownHtml}</td>
+                        <td>${formatDateTime(b.startTime)}${statusHint}</td>
                         <td>${b.credits} cr</td>
                         <td><span class="status-badge status-${b.status}">${b.status}</span></td>
                         <td>
                           ${
                             b.status === 'Booked'
-                              ? `<button class="btn ${hasStarted ? 'btn-success' : 'btn-secondary'} btn-sm" data-action="complete-booking" data-booking-id="${b.id}">Mark Completed</button>`
+                              ? `<button class="btn ${hasStarted ? 'btn-success' : 'btn-outline'} btn-sm" data-action="complete-booking" data-booking-id="${b.id}">Mark Completed</button>`
                               : '—'
                           }
                         </td>
@@ -705,7 +758,7 @@ function renderLeaderboard() {
       <div class="panel-header">
         <div>
           <h3 class="panel-title">Top Mentors Leaderboard</h3>
-          <small style="color:var(--text-muted)">Ranked by completed teaching sessions and time credits earned.</small>
+          <small class="muted-note">Ranked by completed teaching sessions and time credits earned.</small>
         </div>
       </div>
       <div class="table-wrap">
@@ -727,7 +780,7 @@ function renderLeaderboard() {
                 <td><strong>#${i + 1}</strong></td>
                 <td>
                   <div class="mentor-chip">
-                    <span class="avatar" style="background:${m.avatarColor}">${initials(m.name)}</span>
+                    <span class="avatar" aria-hidden="true">${initials(m.name)}</span>
                     <span>${escapeHtml(m.name)}</span>
                   </div>
                 </td>
@@ -746,15 +799,43 @@ function renderLeaderboard() {
 }
 
 function renderBookingModal(now) {
-  if (!bookingModalOfferId) return '';
+  if (!bookingModalOfferId && !bookingSuccessInfo) return '';
+
+  if (bookingSuccessInfo) {
+    return `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+          <div class="modal-header">
+            <div style="display:flex;align-items:center;gap:10px">
+              <span class="success-check" aria-hidden="true">✓</span>
+              <h3 id="modal-title" style="margin:0">Booking Confirmed</h3>
+            </div>
+            <button class="alert-close" data-action="close-modal" aria-label="Close modal">&times;</button>
+          </div>
+          <p style="margin:0 0 10px;font-size:14px">
+            Your session <strong>${escapeHtml(bookingSuccessInfo.skillTitle)}</strong> is booked!
+          </p>
+          <p style="margin:0 0 16px;font-size:13px">
+            Booking ID: <code>${escapeHtml(bookingSuccessInfo.bookingId)}</code> •
+            Deducted: <strong>${bookingSuccessInfo.credits} credits</strong> •
+            New Balance: <strong>${bookingSuccessInfo.newBalance} cr</strong>
+          </p>
+          <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
+            <button class="btn btn-outline btn-sm" data-action="go-sessions">View My Sessions</button>
+            <button class="btn btn-primary btn-sm" data-action="close-modal">Done</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   const offer = appState.offers.find((o) => o.id === bookingModalOfferId);
   if (!offer) return '';
 
   const mentor = getMemberById(offer.mentorId);
   const balance = getMemberBalance(appState, appState.activeMemberId);
   const activeCount = getActiveBookingsCount(appState, appState.activeMemberId);
-  const futureSlots = (offer.slots || [])
-    .filter((s) => new Date(s.startTime).getTime() > now)
+  const allSlots = (offer.slots || [])
     .slice()
     .sort((a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime());
 
@@ -765,7 +846,7 @@ function renderBookingModal(now) {
           <h3 id="modal-title" style="margin:0">${escapeHtml(offer.title)}</h3>
           <button class="alert-close" data-action="close-modal" aria-label="Close modal">&times;</button>
         </div>
-        <p style="margin:0 0 12px;color:var(--text-muted);font-size:13px">
+        <p class="muted-note" style="margin:0 0 8px">
           Mentor: <strong>${escapeHtml(mentor?.name || 'Unknown')}</strong> • ${offer.duration} min • <strong>${offer.creditCost} credits</strong>
         </p>
         <p style="margin:0 0 14px;font-size:13px">
@@ -774,25 +855,28 @@ function renderBookingModal(now) {
 
         ${
           modalError
-            ? `<div class="alert alert-error" style="margin-bottom:12px"><span>${escapeHtml(modalError)}</span></div>`
+            ? `<div class="alert alert-error" style="margin-bottom:12px" role="alert"><span>${escapeHtml(modalError)}</span></div>`
             : ''
         }
 
-        <div style="font-size:12px;font-weight:700;color:var(--text-muted);margin-bottom:8px">
-          SELECT AN AVAILABLE TIME SLOT
+        <div class="section-heading" style="font-size:12px;margin-bottom:8px">
+          Select a Time Slot
         </div>
         ${
-          futureSlots.length === 0
-            ? `<p style="color:var(--text-muted)">No upcoming slots available.</p>`
-            : futureSlots
+          allSlots.length === 0
+            ? `<p class="muted-note">No slots available.</p>`
+            : allSlots
                 .map((slot) => {
+                  const isPast = new Date(slot.startTime).getTime() <= now;
                   const taken = Boolean(slot.bookedByBookingId);
                   return `
-                    <div class="slot-option">
+                    <div class="slot-option ${isPast || taken ? 'slot-disabled' : ''}">
                       <span>${formatDateTime(slot.startTime)}</span>
                       ${
-                        taken
-                          ? `<span class="tag tag-booked">Already Booked</span>`
+                        isPast
+                          ? `<span class="tag tag-past">Past</span>`
+                          : taken
+                          ? `<span class="tag tag-taken">Taken</span>`
                           : `<button class="btn btn-primary btn-sm" data-action="confirm-book" data-offer-id="${offer.id}" data-slot-id="${slot.id}">Confirm (${offer.creditCost} cr)</button>`
                       }
                     </div>
@@ -803,6 +887,257 @@ function renderBookingModal(now) {
       </div>
     </div>
   `;
+}
+
+function renderHelpWidget() {
+  return `
+    <button
+      class="help-fab"
+      data-action="toggle-help"
+      aria-label="${helpOpen ? 'Close Swap Guide help assistant' : 'Open Swap Guide help assistant'}"
+      aria-expanded="${helpOpen ? 'true' : 'false'}"
+    >
+      <span aria-hidden="true">?</span>
+      <span>Swap Guide</span>
+    </button>
+
+    ${
+      helpOpen
+        ? `
+      <aside class="help-drawer" role="dialog" aria-modal="false" aria-label="Swap Guide Help Assistant">
+        <div class="help-header">
+          <div>
+            <h2 class="help-header-title">Swap Guide</h2>
+            <p class="help-header-sub">Read-only assistant · Live app rules &amp; data</p>
+          </div>
+          <button class="alert-close" style="color:var(--cream)" data-action="close-help" aria-label="Close Swap Guide">&times;</button>
+        </div>
+        <div class="help-chips" aria-label="Suggested questions">
+          ${SUGGESTED_QUESTIONS.map(
+            (q, i) =>
+              `<button type="button" class="help-chip" data-action="ask-chip" data-chip-idx="${i}">${escapeHtml(q)}</button>`
+          ).join('')}
+        </div>
+        <div class="help-messages" id="help-messages" aria-live="polite"></div>
+        <form class="help-form" id="help-form">
+          <label for="help-input" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)">Ask Swap Guide a question</label>
+          <input id="help-input" class="help-input" type="text" maxlength="400" placeholder="Ask about credits, refunds, offers..." autocomplete="off" />
+          <button type="submit" class="btn btn-primary btn-sm" ${helpTyping ? 'disabled' : ''}>Send</button>
+        </form>
+      </aside>
+    `
+        : ''
+    }
+  `;
+}
+
+// Plain-text rendering for chat messages (no innerHTML for message text)
+function populateHelpMessages() {
+  const container = document.getElementById('help-messages');
+  if (!container) return;
+  container.textContent = '';
+
+  for (const msg of helpMessages) {
+    const bubble = document.createElement('div');
+    bubble.className = `chat-bubble ${msg.role === 'user' ? 'chat-user' : 'chat-bot'}`;
+
+    const textNode = document.createElement('div');
+    textNode.textContent = msg.text;
+    bubble.appendChild(textNode);
+
+    if (msg.role === 'bot' && Array.isArray(msg.actions) && msg.actions.length > 0) {
+      const actionsWrap = document.createElement('div');
+      actionsWrap.className = 'chat-actions';
+      for (const act of msg.actions) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-outline btn-sm';
+        btn.textContent = act.label;
+        btn.dataset.action = act.type === 'offer' ? 'help-open-offer' : 'help-open-tab';
+        btn.dataset.target = act.target;
+        actionsWrap.appendChild(btn);
+      }
+      bubble.appendChild(actionsWrap);
+    }
+
+    container.appendChild(bubble);
+  }
+
+  if (helpTyping) {
+    const typingBubble = document.createElement('div');
+    typingBubble.className = 'chat-bubble chat-bot';
+    typingBubble.setAttribute('aria-label', 'Swap Guide is typing');
+    const dots = document.createElement('span');
+    dots.className = 'typing-dots';
+    for (let i = 0; i < 3; i += 1) {
+      const dot = document.createElement('span');
+      dot.className = 'typing-dot';
+      dots.appendChild(dot);
+    }
+    typingBubble.appendChild(dots);
+    container.appendChild(typingBubble);
+  }
+
+  container.scrollTop = container.scrollHeight;
+}
+
+function animateBalanceCounters(targetBalance) {
+  const els = document.querySelectorAll('[data-balance-counter]');
+  if (els.length === 0) return;
+  if (prefersReducedMotion() || prevBalance === targetBalance) {
+    els.forEach((el) => {
+      el.textContent = el.dataset.balanceSuffix
+        ? `${targetBalance} ${el.dataset.balanceSuffix}`
+        : `${targetBalance} cr`;
+    });
+    prevBalance = targetBalance;
+    return;
+  }
+
+  const start = prevBalance;
+  const end = targetBalance;
+  const duration = 300;
+  const startTime = performance.now();
+
+  function tick(now) {
+    const progress = Math.min(1, (now - startTime) / duration);
+    const current = Math.round(start + (end - start) * progress);
+    els.forEach((el) => {
+      el.textContent = el.dataset.balanceSuffix
+        ? `${current} ${el.dataset.balanceSuffix}`
+        : `${current} cr`;
+    });
+    if (progress < 1) {
+      requestAnimationFrame(tick);
+    } else {
+      prevBalance = targetBalance;
+    }
+  }
+  requestAnimationFrame(tick);
+}
+
+function applyAnimations(activeBalance) {
+  const reduced = prefersReducedMotion();
+
+  // 1. Sliding nav active indicator
+  const navInner = document.getElementById('nav-inner');
+  const activeNavBtn = navInner?.querySelector('.nav-tab.active');
+  const indicator = document.getElementById('nav-indicator');
+  if (navInner && activeNavBtn && indicator) {
+    const nextLeft = activeNavBtn.offsetLeft;
+    const nextWidth = activeNavBtn.offsetWidth;
+    if (prevIndicatorRect && !reduced && (prevIndicatorRect.left !== nextLeft || prevIndicatorRect.width !== nextWidth)) {
+      indicator.style.width = `${prevIndicatorRect.width}px`;
+      indicator.style.transform = `translateX(${prevIndicatorRect.left}px)`;
+      runMotion(
+        indicator,
+        { transform: `translateX(${nextLeft}px)`, width: `${nextWidth}px` },
+        { duration: 0.24, easing: 'ease-out' }
+      );
+    } else {
+      indicator.style.width = `${nextWidth}px`;
+      indicator.style.transform = `translateX(${nextLeft}px)`;
+    }
+    prevIndicatorRect = { left: nextLeft, width: nextWidth };
+  }
+
+  // 2. Hero exchange loop token (travels once on load, off when reduced motion is on)
+  const tokenEl = document.getElementById('credit-token');
+  const loopEl = document.getElementById('exchange-loop');
+  if (tokenEl && loopEl && !hasPlayedHeroToken) {
+    hasPlayedHeroToken = true;
+    if (!reduced) {
+      const travelX = Math.max(120, loopEl.offsetWidth - 38);
+      runMotion(
+        tokenEl,
+        {
+          transform: ['translateX(0px) scale(0.9)', `translateX(${travelX}px) scale(1.05)`, 'translateX(0px) scale(1)'],
+          opacity: [0.9, 1, 1],
+        },
+        { duration: 1.4, easing: 'ease-in-out' }
+      );
+    }
+  }
+
+  // 3. Page transition on tab switch
+  const tabContent = document.getElementById('tab-content');
+  if (tabContent && prevTab !== activeTab) {
+    prevTab = activeTab;
+    runMotion(
+      tabContent,
+      { opacity: [0, 1], transform: ['translateY(6px)', 'translateY(0px)'] },
+      { duration: 0.22, easing: 'ease-out' }
+    );
+  }
+
+  // 4. Offer cards stagger on initial load, smooth fade/slide on filter/sort
+  if (activeTab === 'marketplace') {
+    const cards = Array.from(document.querySelectorAll('#marketplace-grid .card'));
+    if (cards.length > 0 && !hasStaggeredCards) {
+      hasStaggeredCards = true;
+      if (!reduced) {
+        cards.slice(0, 12).forEach((card, idx) => {
+          runMotion(
+            card,
+            { opacity: [0, 1], transform: ['translateY(10px)', 'translateY(0px)'] },
+            { duration: 0.24, delay: idx * 0.03, easing: 'ease-out' }
+          );
+        });
+      }
+    } else if (cards.length > 0 && shouldAnimateCardsFilter) {
+      shouldAnimateCardsFilter = false;
+      if (!reduced) {
+        cards.slice(0, 12).forEach((card) => {
+          runMotion(
+            card,
+            { opacity: [0.65, 1], transform: ['scale(0.98)', 'scale(1)'] },
+            { duration: 0.18, easing: 'ease-out' }
+          );
+        });
+      }
+    }
+  }
+
+  // 5. Spring booking modal
+  if (shouldAnimateModal) {
+    shouldAnimateModal = false;
+    const modalEl = document.querySelector('.modal');
+    if (modalEl) {
+      const M = getMotionApi();
+      const springOpt = M && typeof M.spring === 'function' ? M.spring({ stiffness: 360, damping: 28 }) : undefined;
+      runMotion(
+        modalEl,
+        { opacity: [0, 1], transform: ['scale(0.94) translateY(8px)', 'scale(1) translateY(0px)'] },
+        springOpt ? { easing: springOpt, duration: 0.28 } : { duration: 0.22 }
+      );
+    }
+  }
+
+  // 6. Toast slide-in
+  const toastEl = document.querySelector('.alert[role="status"]');
+  if (toastEl) {
+    runMotion(
+      toastEl,
+      { opacity: [0, 1], transform: ['translateY(-8px)', 'translateY(0px)'] },
+      { duration: 0.2, easing: 'ease-out' }
+    );
+  }
+
+  // 7. Smooth status change row highlight in My Sessions / Mentor Desk
+  if (lastChangedBookingId) {
+    const row = document.querySelector(`[data-booking-row="${lastChangedBookingId}"]`);
+    lastChangedBookingId = null;
+    if (row) {
+      runMotion(
+        row,
+        { opacity: [0.5, 1], transform: ['translateX(-4px)', 'translateX(0px)'] },
+        { duration: 0.25, easing: 'ease-out' }
+      );
+    }
+  }
+
+  // 8. Balance counter
+  animateBalanceCounters(activeBalance);
 }
 
 function render() {
@@ -821,26 +1156,21 @@ function render() {
   else if (activeTab === 'mentor') contentHtml = renderMentorDesk(now);
   else if (activeTab === 'leaderboard') contentHtml = renderLeaderboard();
 
-  const radius = 22;
-  const circumference = 2 * Math.PI * radius;
-  const reactorPct = Math.min(1, Math.max(0, balance / 15));
-  const dashOffset = circumference * (1 - reactorPct);
-
   const root = document.getElementById('app');
   root.innerHTML = `
     <header class="topbar">
       <div class="topbar-inner">
         <div class="brand">
-          <div class="brand-logo">S//</div>
+          <div class="brand-logo" aria-hidden="true">S</div>
           <div>
             <h1 class="brand-title">SkillSwap</h1>
-            <p class="brand-sub">Chrono-Credit Peer Exchange HUD</p>
+            <p class="brand-sub">Peer Skill Exchange &amp; Time-Credit Platform</p>
           </div>
         </div>
 
         <div class="member-controls">
           <div class="member-select-wrap">
-            <label for="member-switcher">Operator:</label>
+            <label for="member-switcher">Member:</label>
             <select id="member-switcher" class="member-select">
               ${appState.members
                 .map(
@@ -850,20 +1180,14 @@ function render() {
                 .join('')}
             </select>
           </div>
-          <span class="pill ${apiAvailable ? 'pill-live' : 'pill-neutral'}" title="Data persistence mode">
-            ${apiAvailable ? 'NODE: ONLINE' : 'LOCAL CACHE'}
-          </span>
-          <span class="pill" title="Current Wallet Balance">${balance} CR</span>
-          <span class="pill pill-neutral" title="Active Learner Bookings">${activeBookings}/${MAX_ACTIVE_BOOKINGS} SLOTS</span>
-          <button class="btn btn-secondary btn-sm" data-action="toggle-theme" title="Toggle HUD Theme">
-            ${currentTheme === 'dark' ? 'Starlight' : 'Deep Space'}
-          </button>
-          <button class="btn btn-secondary btn-sm" data-action="reset-demo">Reset Core</button>
+          <span class="pill" title="Current Wallet Balance" data-balance-counter="${balance}" data-balance-suffix="CR">${balance} CR</span>
+          <span class="pill pill-indigo" title="Active Learner Bookings">${activeBookings}/${MAX_ACTIVE_BOOKINGS} Active</span>
+          <button class="btn btn-header btn-sm" data-action="reset-demo">Reset Demo</button>
         </div>
       </div>
 
       <nav class="nav-bar" aria-label="Main modules">
-        <div class="nav-inner">
+        <div class="nav-inner" id="nav-inner">
           <button class="nav-tab ${activeTab === 'marketplace' ? 'active' : ''}" data-tab="marketplace">
             Marketplace <span class="nav-badge">${appState.offers.length}</span>
           </button>
@@ -879,40 +1203,40 @@ function render() {
           <button class="nav-tab ${activeTab === 'leaderboard' ? 'active' : ''}" data-tab="leaderboard">
             Leaderboard
           </button>
+          <span class="nav-indicator" id="nav-indicator" aria-hidden="true"></span>
         </div>
       </nav>
     </header>
 
     <main class="container">
-      <section class="hero-banner">
+      <section class="hero-banner" aria-label="SkillSwap overview">
         <div class="hero-left">
           <h2>Teach one hour. Learn one hour. Keep every credit honest.</h2>
-          <p>Operator: <strong>${escapeHtml(activeMember.name)}</strong> (${escapeHtml(activeMember.major)}) · PWIOI ID: <strong>2601040047</strong></p>
+          <p>Signed in as <strong>${escapeHtml(activeMember.name)}</strong> (${escapeHtml(activeMember.major)}) · ${apiAvailable ? 'Synced with server' : 'Local browser mode'}</p>
+          <span class="roll-chip">Roll No: 2601040047</span>
         </div>
-        <div class="hero-telemetry">
-          <div class="reactor-wrap" title="Chrono-Credit Reserve Gauge">
-            <svg class="reactor-ring" viewBox="0 0 54 54" aria-hidden="true">
-              <circle class="reactor-bg" cx="27" cy="27" r="${radius}" />
-              <circle class="reactor-arc" cx="27" cy="27" r="${radius}" stroke-dasharray="${circumference.toFixed(2)}" stroke-dashoffset="${dashOffset.toFixed(2)}" />
-            </svg>
-            <div class="reactor-meta">
-              <span class="reactor-val">${balance} CR</span>
-              <span>RESERVE CORE</span>
-            </div>
+
+        <div class="exchange-loop" id="exchange-loop" aria-label="SkillSwap credit exchange loop">
+          <span class="credit-token" id="credit-token" aria-hidden="true">1</span>
+          <span class="loop-step">Teach</span>
+          <span class="loop-arrow" aria-hidden="true">→</span>
+          <span class="loop-step">Earn credits</span>
+          <span class="loop-arrow" aria-hidden="true">→</span>
+          <span class="loop-step">Learn</span>
+        </div>
+
+        <div class="hero-stats">
+          <div class="hero-stat">
+            <span class="hero-stat-val" data-balance-counter="${balance}" data-balance-suffix="cr">${balance} cr</span>
+            <span class="hero-stat-lbl">Balance</span>
           </div>
-          <div class="hero-stats">
-            <div class="hero-stat">
-              <span class="hero-stat-val">${appState.offers.length}</span>
-              <span class="hero-stat-lbl">Offers</span>
-            </div>
-            <div class="hero-stat">
-              <span class="hero-stat-val">${activeBookings}/${MAX_ACTIVE_BOOKINGS}</span>
-              <span class="hero-stat-lbl">Active</span>
-            </div>
-            <div class="hero-stat">
-              <span class="hero-stat-val">${appState.bookings.filter((b) => b.status === 'Completed').length}</span>
-              <span class="hero-stat-lbl">Completed</span>
-            </div>
+          <div class="hero-stat">
+            <span class="hero-stat-val">${appState.offers.length}</span>
+            <span class="hero-stat-lbl">Offers</span>
+          </div>
+          <div class="hero-stat">
+            <span class="hero-stat-val">${activeBookings}/${MAX_ACTIVE_BOOKINGS}</span>
+            <span class="hero-stat-lbl">Booked</span>
           </div>
         </div>
       </section>
@@ -928,12 +1252,61 @@ function render() {
           : ''
       }
 
-      ${contentHtml}
+      <div id="tab-content">${contentHtml}</div>
     </main>
 
     ${renderBookingModal(now)}
+    ${renderHelpWidget()}
   `;
+
+  if (helpOpen) {
+    populateHelpMessages();
+  }
+  applyAnimations(balance);
 }
+
+async function submitHelpQuestion(rawQuestion) {
+  const question = String(rawQuestion || '').trim();
+  if (!question || helpTyping) return;
+
+  helpMessages = [...helpMessages, { role: 'user', text: question }];
+  helpTyping = true;
+  render();
+
+  const history = helpMessages.slice(-6).map((m) => ({ role: m.role, text: m.text }));
+  const reply = await askAssistant({
+    question,
+    history,
+    state: appState,
+    apiAvailable,
+    now: Date.now(),
+  });
+
+  helpTyping = false;
+  helpMessages = [
+    ...helpMessages,
+    { role: 'bot', text: reply.text, actions: reply.actions || [] },
+  ];
+  render();
+
+  const input = document.getElementById('help-input');
+  if (input) input.focus();
+}
+
+// Keyboard support (Escape closes Help drawer or Booking modal)
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if (bookingModalOfferId || bookingSuccessInfo) {
+      bookingModalOfferId = null;
+      bookingSuccessInfo = null;
+      modalError = null;
+      render();
+    } else if (helpOpen) {
+      helpOpen = false;
+      render();
+    }
+  }
+});
 
 // Event Delegation
 document.addEventListener('click', async (e) => {
@@ -949,6 +1322,7 @@ document.addEventListener('click', async (e) => {
   if (!actionEl) {
     if (e.target.id === 'modal-backdrop') {
       bookingModalOfferId = null;
+      bookingSuccessInfo = null;
       modalError = null;
       render();
     }
@@ -959,12 +1333,18 @@ document.addEventListener('click', async (e) => {
   const now = Date.now();
 
   if (action === 'dismiss-alert') {
+    const toastEl = document.querySelector('.alert[role="status"]');
+    if (toastEl && !prefersReducedMotion()) {
+      const anim = runMotion(
+        toastEl,
+        { opacity: [1, 0], transform: ['translateY(0px)', 'translateY(-8px)'] },
+        { duration: 0.16, easing: 'ease-in' }
+      );
+      if (anim && anim.finished) {
+        await anim.finished;
+      }
+    }
     alertMsg = null;
-    render();
-  } else if (action === 'toggle-theme') {
-    currentTheme = currentTheme === 'dark' ? 'light' : 'dark';
-    document.documentElement.setAttribute('data-theme', currentTheme);
-    localStorage.setItem(THEME_KEY, currentTheme);
     render();
   } else if (action === 'reset-demo') {
     if (apiAvailable) {
@@ -978,16 +1358,27 @@ document.addEventListener('click', async (e) => {
       saveState(appState);
     }
     bookingModalOfferId = null;
+    bookingSuccessInfo = null;
     modalError = null;
+    lastHighlightedTxId = null;
     setAlert('success', 'Demo data has been reset to its initial state.');
     render();
   } else if (action === 'open-book') {
     bookingModalOfferId = actionEl.dataset.offerId;
+    bookingSuccessInfo = null;
     modalError = null;
+    shouldAnimateModal = true;
     render();
   } else if (action === 'close-modal') {
     bookingModalOfferId = null;
+    bookingSuccessInfo = null;
     modalError = null;
+    render();
+  } else if (action === 'go-sessions') {
+    bookingModalOfferId = null;
+    bookingSuccessInfo = null;
+    modalError = null;
+    activeTab = 'sessions';
     render();
   } else if (action === 'confirm-book') {
     const payload = {
@@ -1001,9 +1392,18 @@ document.addEventListener('click', async (e) => {
     if (res.ok) {
       appState = res.state;
       saveState(appState);
+      const newestTx = getMemberLedger(appState, appState.activeMemberId)[0];
+      lastHighlightedTxId = newestTx ? newestTx.id : null;
+      const newBal = getMemberBalance(appState, appState.activeMemberId);
       bookingModalOfferId = null;
       modalError = null;
-      const newBal = getMemberBalance(appState, appState.activeMemberId);
+      bookingSuccessInfo = {
+        bookingId: res.booking.id,
+        skillTitle: res.booking.skillTitle,
+        credits: res.booking.credits,
+        newBalance: newBal,
+      };
+      shouldAnimateModal = true;
       setAlert(
         'success',
         `Booking confirmed! ID: ${res.booking.id} — ${res.booking.credits} credits deducted. New balance: ${newBal} credits.`
@@ -1023,6 +1423,9 @@ document.addEventListener('click', async (e) => {
     if (res.ok) {
       appState = res.state;
       saveState(appState);
+      const newestTx = getMemberLedger(appState, appState.activeMemberId)[0];
+      lastHighlightedTxId = newestTx ? newestTx.id : null;
+      lastChangedBookingId = bookingId;
       setAlert(
         'success',
         `Session cancelled. ${res.isFullRefund ? 'Full' : '50%'} refund of ${res.refundAmount} credit(s) added to your wallet and the slot is open again.`
@@ -1047,6 +1450,7 @@ document.addEventListener('click', async (e) => {
     if (res.ok) {
       appState = res.state;
       saveState(appState);
+      lastChangedBookingId = bookingId;
       setAlert('success', `Thank you! Your ${score}-star rating has been recorded.`);
     } else {
       setAlert('error', res.error);
@@ -1062,6 +1466,9 @@ document.addEventListener('click', async (e) => {
     if (res.ok) {
       appState = res.state;
       saveState(appState);
+      const newestTx = getMemberLedger(appState, appState.activeMemberId)[0];
+      lastHighlightedTxId = newestTx ? newestTx.id : null;
+      lastChangedBookingId = bookingId;
       setAlert('success', 'Session marked Completed! Credits have been transferred to your wallet.');
     } else {
       setAlert('error', res.error);
@@ -1079,10 +1486,37 @@ document.addEventListener('click', async (e) => {
     render();
   } else if (action === 'pick-sector') {
     filters.category = actionEl.dataset.sector || 'All';
+    shouldAnimateCardsFilter = true;
     render();
   } else if (action === 'export-csv') {
     exportLedgerCsv(appState.activeMemberId);
     setAlert('success', 'Ledger exported as CSV.');
+    render();
+  } else if (action === 'toggle-help') {
+    helpOpen = !helpOpen;
+    render();
+    if (helpOpen) {
+      const input = document.getElementById('help-input');
+      if (input) input.focus();
+    }
+  } else if (action === 'close-help') {
+    helpOpen = false;
+    render();
+  } else if (action === 'ask-chip') {
+    const idx = Number(actionEl.dataset.chipIdx);
+    const q = SUGGESTED_QUESTIONS[idx];
+    if (q) await submitHelpQuestion(q);
+  } else if (action === 'help-open-tab') {
+    activeTab = actionEl.dataset.target || 'marketplace';
+    helpOpen = false;
+    render();
+  } else if (action === 'help-open-offer') {
+    activeTab = 'marketplace';
+    bookingModalOfferId = actionEl.dataset.target;
+    bookingSuccessInfo = null;
+    modalError = null;
+    shouldAnimateModal = true;
+    helpOpen = false;
     render();
   }
 });
@@ -1097,18 +1531,24 @@ document.addEventListener('change', async (e) => {
       appState = { ...appState, activeMemberId: memberId };
     }
     saveState(appState);
+    prevBalance = getMemberBalance(appState, appState.activeMemberId);
     bookingModalOfferId = null;
+    bookingSuccessInfo = null;
     modalError = null;
     alertMsg = null;
+    lastHighlightedTxId = null;
     render();
   } else if (e.target.id === 'category-select') {
     filters.category = e.target.value;
+    shouldAnimateCardsFilter = true;
     render();
   } else if (e.target.id === 'level-select') {
     filters.level = e.target.value;
+    shouldAnimateCardsFilter = true;
     render();
   } else if (e.target.id === 'sort-select') {
     filters.sort = e.target.value;
+    shouldAnimateCardsFilter = true;
     render();
   } else if (e.target.id === 'offer-category') {
     draftOfferForm.category = e.target.value;
@@ -1123,6 +1563,7 @@ document.addEventListener('input', (e) => {
   if (e.target.id === 'search-input') {
     filters.search = e.target.value;
     const cursorPos = e.target.selectionStart;
+    shouldAnimateCardsFilter = true;
     render();
     const el = document.getElementById('search-input');
     if (el) {
@@ -1139,6 +1580,15 @@ document.addEventListener('input', (e) => {
 });
 
 document.addEventListener('submit', async (e) => {
+  if (e.target.id === 'help-form') {
+    e.preventDefault();
+    const input = document.getElementById('help-input');
+    const val = input ? input.value : '';
+    if (input) input.value = '';
+    await submitHelpQuestion(val);
+    return;
+  }
+
   if (e.target.id === 'create-offer-form') {
     e.preventDefault();
     const payload = {
