@@ -139,9 +139,17 @@ let draftOfferForm = {
   description: '',
 };
 
-// Theme setup
-let currentTheme = localStorage.getItem(THEME_KEY) || 'light';
+// Theme setup (defaults to Deep Space Sci-Fi HUD)
+let currentTheme = localStorage.getItem(THEME_KEY) || 'dark';
 document.documentElement.setAttribute('data-theme', currentTheme);
+
+function formatCountdown(msUntil) {
+  if (msUntil <= 0) return 'STARTED';
+  const totalMins = Math.floor(msUntil / 60000);
+  const hrs = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  return `T-${String(hrs).padStart(2, '0')}h ${String(mins).padStart(2, '0')}m`;
+}
 
 function setAlert(type, text) {
   alertMsg = { type, text };
@@ -252,12 +260,37 @@ function renderMarketplace(now) {
     return getOfferAverageRating(b) - getOfferAverageRating(a);
   });
 
+  const sectorCounts = CATEGORIES.map((cat) => ({
+    cat,
+    openCount: appState.offers.filter(
+      (o) => o.category === cat && getOpenSlots(o, now).length > 0
+    ).length,
+  }));
+
   return `
+    <section class="sector-pulse" aria-label="Skill sector telemetry">
+      <span class="sector-pulse-title">Skill Sector Pulse</span>
+      <div class="sector-chips">
+        <button class="sector-chip ${filters.category === 'All' ? 'active' : ''}" data-action="pick-sector" data-sector="All">
+          ALL (${appState.offers.length})
+        </button>
+        ${sectorCounts
+          .map(
+            (s) => `
+          <button class="sector-chip ${filters.category === s.cat ? 'active' : ''}" data-action="pick-sector" data-sector="${s.cat}">
+            ${escapeHtml(s.cat)} · ${s.openCount} open
+          </button>
+        `
+          )
+          .join('')}
+      </div>
+    </section>
+
     ${
       recommended.length > 0
         ? `
       <section class="rec-strip">
-        <h3 class="section-heading">Recommended for You</h3>
+        <h3 class="section-heading">Neural Match // Recommended for You</h3>
         <div class="grid-cards">
           ${recommended.map((o) => renderOfferCard(o, now)).join('')}
         </div>
@@ -456,7 +489,15 @@ function renderMySessions(now) {
                   const refundPreview = fullRefund ? b.credits : Math.floor(b.credits / 2);
 
                   let actionHtml = '—';
+                  let countdownHtml = '';
                   if (b.status === 'Booked') {
+                    countdownHtml = `
+                      <div>
+                        <span class="countdown-tag ${fullRefund ? 'countdown-safe' : 'countdown-warn'}">
+                          ${formatCountdown(msUntil)} · ${fullRefund ? '100% REFUND SHIELD' : '50% DECAY PROTOCOL'}
+                        </span>
+                      </div>
+                    `;
                     actionHtml = `
                       <button class="btn btn-danger btn-sm" data-action="cancel-booking" data-booking-id="${b.id}">
                         Cancel (${fullRefund ? 'Full' : '50%'}: ${refundPreview} cr)
@@ -484,7 +525,7 @@ function renderMySessions(now) {
                       <td><code>${escapeHtml(b.id)}</code></td>
                       <td><strong>${escapeHtml(b.skillTitle)}</strong></td>
                       <td>${escapeHtml(mentor?.name || 'Unknown')}</td>
-                      <td>${formatDateTime(b.startTime)}</td>
+                      <td>${formatDateTime(b.startTime)}${countdownHtml}</td>
                       <td>${b.credits} cr</td>
                       <td><span class="status-badge status-${b.status}">${b.status}</span></td>
                       <td>${actionHtml}</td>
@@ -633,7 +674,7 @@ function renderMentorDesk(now) {
                           <code>${escapeHtml(b.id)}</code>
                         </td>
                         <td>${escapeHtml(learner?.name || 'Unknown')}</td>
-                        <td>${formatDateTime(b.startTime)}</td>
+                        <td>${formatDateTime(b.startTime)}${countdownHtml}</td>
                         <td>${b.credits} cr</td>
                         <td><span class="status-badge status-${b.status}">${b.status}</span></td>
                         <td>
@@ -780,21 +821,26 @@ function render() {
   else if (activeTab === 'mentor') contentHtml = renderMentorDesk(now);
   else if (activeTab === 'leaderboard') contentHtml = renderLeaderboard();
 
+  const radius = 22;
+  const circumference = 2 * Math.PI * radius;
+  const reactorPct = Math.min(1, Math.max(0, balance / 15));
+  const dashOffset = circumference * (1 - reactorPct);
+
   const root = document.getElementById('app');
   root.innerHTML = `
     <header class="topbar">
       <div class="topbar-inner">
         <div class="brand">
-          <div class="brand-logo">S</div>
+          <div class="brand-logo">S//</div>
           <div>
             <h1 class="brand-title">SkillSwap</h1>
-            <p class="brand-sub">Peer Skill Exchange &amp; Time-Credit Platform</p>
+            <p class="brand-sub">Chrono-Credit Peer Exchange HUD</p>
           </div>
         </div>
 
         <div class="member-controls">
           <div class="member-select-wrap">
-            <label for="member-switcher">Member:</label>
+            <label for="member-switcher">Operator:</label>
             <select id="member-switcher" class="member-select">
               ${appState.members
                 .map(
@@ -804,12 +850,15 @@ function render() {
                 .join('')}
             </select>
           </div>
-          <span class="pill" title="Current Wallet Balance">${balance} Credits</span>
-          <span class="pill pill-neutral" title="Active Learner Bookings">${activeBookings}/${MAX_ACTIVE_BOOKINGS} Active</span>
-          <button class="btn btn-secondary btn-sm" data-action="toggle-theme" title="Toggle Dark Mode">
-            ${currentTheme === 'dark' ? 'Light' : 'Dark'}
+          <span class="pill ${apiAvailable ? 'pill-live' : 'pill-neutral'}" title="Data persistence mode">
+            ${apiAvailable ? 'NODE: ONLINE' : 'LOCAL CACHE'}
+          </span>
+          <span class="pill" title="Current Wallet Balance">${balance} CR</span>
+          <span class="pill pill-neutral" title="Active Learner Bookings">${activeBookings}/${MAX_ACTIVE_BOOKINGS} SLOTS</span>
+          <button class="btn btn-secondary btn-sm" data-action="toggle-theme" title="Toggle HUD Theme">
+            ${currentTheme === 'dark' ? 'Starlight' : 'Deep Space'}
           </button>
-          <button class="btn btn-secondary btn-sm" data-action="reset-demo">Reset Demo</button>
+          <button class="btn btn-secondary btn-sm" data-action="reset-demo">Reset Core</button>
         </div>
       </div>
 
@@ -836,22 +885,34 @@ function render() {
 
     <main class="container">
       <section class="hero-banner">
-        <div>
+        <div class="hero-left">
           <h2>Teach one hour. Learn one hour. Keep every credit honest.</h2>
-          <p>Signed in as <strong>${escapeHtml(activeMember.name)}</strong> (${escapeHtml(activeMember.major)}) — PWIOI Roll No: <strong>2601040047</strong></p>
+          <p>Operator: <strong>${escapeHtml(activeMember.name)}</strong> (${escapeHtml(activeMember.major)}) · PWIOI ID: <strong>2601040047</strong></p>
         </div>
-        <div class="hero-stats">
-          <div class="hero-stat">
-            <span class="hero-stat-val">${appState.offers.length}</span>
-            <span class="hero-stat-lbl">Skill Offers</span>
+        <div class="hero-telemetry">
+          <div class="reactor-wrap" title="Chrono-Credit Reserve Gauge">
+            <svg class="reactor-ring" viewBox="0 0 54 54" aria-hidden="true">
+              <circle class="reactor-bg" cx="27" cy="27" r="${radius}" />
+              <circle class="reactor-arc" cx="27" cy="27" r="${radius}" stroke-dasharray="${circumference.toFixed(2)}" stroke-dashoffset="${dashOffset.toFixed(2)}" />
+            </svg>
+            <div class="reactor-meta">
+              <span class="reactor-val">${balance} CR</span>
+              <span>RESERVE CORE</span>
+            </div>
           </div>
-          <div class="hero-stat">
-            <span class="hero-stat-val">${balance}</span>
-            <span class="hero-stat-lbl">Your Credits</span>
-          </div>
-          <div class="hero-stat">
-            <span class="hero-stat-val">${appState.bookings.filter((b) => b.status === 'Completed').length}</span>
-            <span class="hero-stat-lbl">Completed</span>
+          <div class="hero-stats">
+            <div class="hero-stat">
+              <span class="hero-stat-val">${appState.offers.length}</span>
+              <span class="hero-stat-lbl">Offers</span>
+            </div>
+            <div class="hero-stat">
+              <span class="hero-stat-val">${activeBookings}/${MAX_ACTIVE_BOOKINGS}</span>
+              <span class="hero-stat-lbl">Active</span>
+            </div>
+            <div class="hero-stat">
+              <span class="hero-stat-val">${appState.bookings.filter((b) => b.status === 'Completed').length}</span>
+              <span class="hero-stat-lbl">Completed</span>
+            </div>
           </div>
         </div>
       </section>
@@ -1015,6 +1076,9 @@ document.addEventListener('click', async (e) => {
   } else if (action === 'remove-draft-slot') {
     const idx = Number(actionEl.dataset.slotIdx);
     draftSlots = draftSlots.filter((_, i) => i !== idx);
+    render();
+  } else if (action === 'pick-sector') {
+    filters.category = actionEl.dataset.sector || 'All';
     render();
   } else if (action === 'export-csv') {
     exportLedgerCsv(appState.activeMemberId);
